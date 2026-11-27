@@ -9,6 +9,8 @@ All notable changes to `knowledgevault` are documented in this file.
 - Search counts matching words once per field and computes document frequencies
   in a single pass over the vault. This speeds up multiword queries, including
   complete questions, while preserving scores, result order and previews.
+- Searching a subtree or node kind skips scoring ineligible notes. Returned
+  scores still use document frequencies from the whole vault.
 
 ## 0.17.3 - 2026-11-26
 

@@ -68,6 +68,34 @@ def test_more_query_terms_do_not_retokenize_the_same_note(tmp_path, monkeypatch)
     assert note_scans <= single_word_scans
 
 
+def test_scoped_search_scores_only_eligible_nodes_with_vault_wide_weights(tmp_path, monkeypatch):
+    kb = _kb(tmp_path)
+    _node(kb, "projects/a", "# First\n\nQuartz.")
+    _node(kb, "projects/b", "# Second\n\nQuartz.")
+    _node(kb, "projects_old", "# Old projects\n\nQuartz.")
+
+    unfiltered = ops.search_nodes(kb, "quartz", collapse=False)
+    expected = [row for row in unfiltered["results"] if row["path"].startswith("projects/")]
+    assert len(expected) == 2
+    score_document = search._score_document
+    scored_paths = []
+
+    def record_score(doc, *args):
+        scored_paths.append(doc.path)
+        return score_document(doc, *args)
+
+    monkeypatch.setattr(search, "_score_document", record_score)
+    scoped = ops.search_nodes(
+        kb, "quartz", kinds=["entity"], path_prefix="projects", collapse=False
+    )
+    assert scoped["results"] == expected
+    assert sorted(scored_paths) == ["projects/a", "projects/b"]
+
+    scored_paths.clear()
+    assert ops.search_nodes(kb, "quartz", path_prefix="missing")["results"] == []
+    assert scored_paths == []
+
+
 def test_short_queries_match_whole_words_only(tmp_path):
     kb = _kb(tmp_path)
     _node(

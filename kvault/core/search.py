@@ -159,8 +159,8 @@ def search_nodes(
     descendant's fact: its matched fields are body/headings only, and a kept
     strict descendant — not a background child such as ``deep_context/`` —
     scores at least half as much. Anchored matches (path/title/aliases) are
-    never collapsed. ``kinds`` and ``path_prefix`` filter after scoring so
-    IDF stays corpus-wide.
+    never collapsed. ``kinds`` and ``path_prefix`` restrict individual
+    document scoring. IDF stays corpus-wide.
     """
     query = query.strip()
     if not query:
@@ -177,19 +177,22 @@ def search_nodes(
     if not query_tokens:
         return {"query": query, "count": 0, "total_matched": 0, "results": []}
 
-    idf = _idf(documents, query_tokens)
+    wanted_kinds = {k.strip().lower() for k in kinds or () if k and k.strip()}
+    prefix = _normalize_prefix(path_prefix)
+    candidates = documents
+    if wanted_kinds:
+        candidates = [doc for doc in candidates if doc.kind in wanted_kinds]
+    if prefix is not None and prefix != ".":
+        candidates = [doc for doc in candidates if _under_prefix(doc.path, prefix)]
+
+    # Keep scores comparable across scopes. Only eligible nodes need an individual score.
+    idf = _idf(documents, query_tokens) if candidates else {}
     scored: List[Tuple[float, SearchDocument, Set[str]]] = []
-    for doc in documents:
+    for doc in candidates:
         score, matched_fields = _score_document(doc, query, query_tokens, idf)
         if score > 0:
             scored.append((score, doc, matched_fields))
 
-    wanted_kinds = {k.strip().lower() for k in kinds or () if k and k.strip()}
-    prefix = _normalize_prefix(path_prefix)
-    if wanted_kinds:
-        scored = [item for item in scored if item[1].kind in wanted_kinds]
-    if prefix is not None:
-        scored = [item for item in scored if _under_prefix(item[1].path, prefix)]
     collapsed_by: Dict[str, str] = {}
     if collapse:
         scored, collapsed_by = _collapse_ancestors(scored, page_size=limit)

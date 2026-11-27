@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -602,10 +603,17 @@ def _score_document(
         "headings": (headings_norm, 4.0),
         "body": (body_norm, 1.0),
     }
+    # Normalization already separates the original tokens with single spaces.
+    # Count only the words this query needs, once per field.
+    wanted = set(query_tokens)
+    field_counts = [
+        (field_name, weight, Counter(word for word in field_text.split() if word in wanted))
+        for field_name, (field_text, weight) in fields.items()
+    ]
     for token in query_tokens:
         token_idf = idf.get(token, 1.0)
-        for field_name, (field_text, weight) in fields.items():
-            count = _tokens(field_text).count(token)
+        for field_name, weight, counts in field_counts:
+            count = counts[token]
             if count:
                 matched_fields.add(field_name)
                 score += token_idf * weight * (count / (count + 1.2))
@@ -636,17 +644,14 @@ def _phrase_score(
 
 def _idf(documents: Sequence[SearchDocument], query_tokens: Sequence[str]) -> Dict[str, float]:
     n = max(len(documents), 1)
-    values: Dict[str, float] = {}
-    for token in set(query_tokens):
-        df = 0
-        for doc in documents:
-            corpus = " ".join(
-                [doc.path, doc.title, " ".join(doc.aliases), " ".join(doc.headings), doc.content]
-            )
-            if token in set(_tokens(corpus)):
-                df += 1
-        values[token] = math.log((n + 1) / (df + 1)) + 1.0
-    return values
+    wanted = set(query_tokens)
+    frequencies: Counter[str] = Counter()
+    for doc in documents:
+        corpus = " ".join(
+            [doc.path, doc.title, " ".join(doc.aliases), " ".join(doc.headings), doc.content]
+        )
+        frequencies.update(wanted.intersection(_tokens(corpus)))
+    return {token: math.log((n + 1) / (frequencies[token] + 1)) + 1.0 for token in wanted}
 
 
 def _snippet(

@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from kvault.core import operations as ops
+from kvault.core import search
 
 
 def _node(kb: Path, rel: str, body: str) -> None:
@@ -32,6 +33,39 @@ def _kb(tmp_path: Path) -> Path:
 
 def _paths(result):
     return [r["path"] for r in result["results"]]
+
+
+def test_repeated_query_terms_keep_their_score_weight(tmp_path):
+    kb = _kb(tmp_path)
+    _node(kb, "projects/first", "# First\n\nQuartz.")
+    _node(kb, "projects/second", "# Second\n\nBasalt.")
+
+    both = ops.search_nodes(kb, "quartz basalt")
+    assert both["results"][0]["score"] == both["results"][1]["score"]
+    assert _paths(ops.search_nodes(kb, "basalt QUARTZ/quartz"))[0] == "projects/first"
+    assert _paths(ops.search_nodes(kb, "quartz BASALT/basalt"))[0] == "projects/second"
+
+
+def test_more_query_terms_do_not_retokenize_the_same_note(tmp_path, monkeypatch):
+    kb = _kb(tmp_path)
+    _node(kb, "projects/minerals", "# Samples\n\nQuartz grains from the creekbed.")
+    tokenize = search._tokens
+    note_scans = 0
+
+    def count_note_scans(text):
+        nonlocal note_scans
+        if "creekbed" in text:
+            note_scans += 1
+        return tokenize(text)
+
+    monkeypatch.setattr(search, "_tokens", count_note_scans)
+    result = ops.search_nodes(kb, "quartz", collapse=False)
+    assert _paths(result) == ["projects/minerals"]
+    single_word_scans = note_scans
+    note_scans = 0
+    result = ops.search_nodes(kb, "quartz basalt shale feldspar", collapse=False)
+    assert _paths(result) == ["projects/minerals"]
+    assert note_scans <= single_word_scans
 
 
 def test_short_queries_match_whole_words_only(tmp_path):

@@ -6,6 +6,7 @@ import json
 from threading import Barrier, Event
 
 from click.testing import CliRunner
+import pytest
 
 from kvault.cli.main import cli
 from kvault.core import operations as ops
@@ -84,21 +85,26 @@ def test_competing_clients_on_one_revision_have_one_winner(empty_kb):
     assert "Independent appendix." in file.read_text()
 
 
-def test_waiting_mark_preserves_a_successful_guarded_edit(empty_kb, monkeypatch):
-    path, file = setup_leaf(empty_kb)
-    expected = digest(file)
-    mark_waiting = Event()
+def observe_waiting_writer(monkeypatch):
+    waiting = Event()
     try_acquire = KBWriteLock._try_acquire
 
     def observe_contention(lock):
         acquired, broke = try_acquire(lock)
         if not acquired:
-            mark_waiting.set()
+            waiting.set()
         return acquired, broke
 
+    monkeypatch.setattr(KBWriteLock, "_try_acquire", observe_contention)
+    return waiting
+
+
+def test_waiting_mark_preserves_a_successful_guarded_edit(empty_kb, monkeypatch):
+    path, file = setup_leaf(empty_kb)
+    expected = digest(file)
+    mark_waiting = observe_waiting_writer(monkeypatch)
     with ThreadPoolExecutor(max_workers=1) as pool:
         with KBWriteLock(empty_kb):
-            monkeypatch.setattr(KBWriteLock, "_try_acquire", observe_contention)
             marking = pool.submit(ops.mark_node, empty_kb, path, verify_by="2030-06-01")
             assert mark_waiting.wait(timeout=5)
             edited = ops.write_node(
@@ -114,6 +120,23 @@ def test_waiting_mark_preserves_a_successful_guarded_edit(empty_kb, monkeypatch)
     node = ops.read_node(empty_kb, path)
     assert node["content"] == "Revised terms. Independent appendix."
     assert str(node["meta"]["verify_by"]) == "2030-06-01"
+
+
+@pytest.mark.parametrize("meta", [None, {"source": "manual:inventory"}])
+def test_waiting_full_write_preserves_a_new_decision(empty_kb, monkeypatch, meta):
+    path, _ = setup_leaf(empty_kb)
+    waiting = observe_waiting_writer(monkeypatch)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with KBWriteLock(empty_kb):
+            writing = pool.submit(ops.write_node, empty_kb, path, "Revised terms.", meta=meta)
+            assert waiting.wait(timeout=5)
+            assert ops.mark_node(empty_kb, path, verify_by="2030-06-01")["success"]
+        assert writing.result(timeout=5)["success"]
+
+    node = ops.read_node(empty_kb, path)
+    assert node["content"] == "Revised terms."
+    assert str(node["meta"].get("verify_by")) == "2030-06-01"
+    assert node["meta"]["source"] == (meta or {"source": "auto:cli"})["source"]
 
 
 def test_preflight_checks_all_guarded_rollups_before_writing(empty_kb):

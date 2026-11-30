@@ -1605,26 +1605,9 @@ def write_node(
 ) -> Dict[str, Any]:
     """Write any node summary with YAML frontmatter.
 
-    See :func:`_write_node`. A patch is read, applied and written under one
-    hold of the (reentrant) write lock, so no other writer lands between the
-    read it was matched against and the write.
+    Hold the lock through the read and write. Even a full-body replacement
+    merges the caller's metadata with the current frontmatter.
     """
-    args: Dict[str, Any] = dict(
-        content=content,
-        meta=meta,
-        create=create,
-        reasoning=reasoning,
-        journal_source=journal_source,
-        default_source=default_source,
-        event_ids=event_ids,
-        new_root=new_root,
-        allow_similar=allow_similar,
-        drop_meta_keys=drop_meta_keys,
-        preserve_dates=preserve_dates,
-        patches=patches,
-    )
-    if patches is None and expected_sha256 is None and not event_ids:
-        return _write_node(kg_root, path, **args)
     with KBWriteLock(kg_root) as lock:
         if expected_sha256 is not None:
             if create:
@@ -1634,7 +1617,22 @@ def write_node(
             conflict = _summary_revision_error(kg_root, _normalize_node_path(path), expected_sha256)
             if conflict:
                 return conflict
-        result = _write_node(kg_root, path, **args)
+        result = _write_node(
+            kg_root,
+            path,
+            content=content,
+            meta=meta,
+            create=create,
+            reasoning=reasoning,
+            journal_source=journal_source,
+            default_source=default_source,
+            event_ids=event_ids,
+            new_root=new_root,
+            allow_similar=allow_similar,
+            drop_meta_keys=drop_meta_keys,
+            preserve_dates=preserve_dates,
+            patches=patches,
+        )
     if result.get("success"):
         for lock_note in _lock_notes(lock):
             nt.attach_note(result, lock_note)

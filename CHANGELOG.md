@@ -23,6 +23,8 @@ All notable changes to `knowledgevault` are documented in this file.
   reacquire its own lock while applying a revision-checked edit.
 - `mark` reads the current note while holding the write lock. Recording a
   decision could previously restore the old body after a concurrent edit.
+- A full-body `write` merges frontmatter under the same lock. It preserves
+  decisions another writer recorded while the edit was waiting.
 
 - Searching for an alphanumeric reference such as `RV-314` now previews its
   complete spelling when it occurs in the note. A nearby variant such as

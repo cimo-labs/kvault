@@ -157,6 +157,44 @@ def test_snippet_omits_an_overlong_word_instead_of_making_a_new_label(tmp_path):
         assert hit["snippet"] == "..."[:budget]
 
 
+@pytest.mark.parametrize("neighbor", ["RV-314-B", "old/RV-314", "RV-314_5", "RV314-X"])
+def test_direct_reference_preview_distinguishes_a_neighbor(tmp_path, neighbor):
+    kb = _kb(tmp_path)
+    reference = "RV314" if neighbor.startswith("RV314") else "RV-314"
+    _node(
+        kb,
+        "reviews",
+        f"# Review\n\n{neighbor} was released."
+        + " Earlier notes for another item." * 14
+        + f" ({reference}) remains on hold pending inspection.",
+    )
+    hit = ops.search_nodes(kb, reference.lower(), compact=True)["results"][0]
+    assert f"({reference}) remains on hold" in hit["snippet"]
+    assert neighbor not in hit["snippet"]
+
+
+def test_reference_preview_keeps_the_normalized_match_when_literal_is_absent(tmp_path):
+    kb = _kb(tmp_path)
+    _node(kb, "reviews", "# Review\n\n" + "Earlier notes. " * 32 + "RV / 314 awaits inspection.")
+    hit = ops.search_nodes(kb, "RV-314", compact=True)["results"][0]
+    assert "RV / 314 awaits inspection." in hit["snippet"]
+
+
+def test_reference_in_a_longer_question_keeps_the_query_preview(tmp_path):
+    kb = _kb(tmp_path)
+    _node(
+        kb,
+        "reviews",
+        "# Conditions\nThe warranty excludes plating."
+        + " Other information on finishes." * 12
+        + " Legacy QP-134 costs $140.",
+    )
+    hit = ops.search_nodes(kb, "Does the warranty include plating, as on QP-134?", compact=True)[
+        "results"
+    ][0]
+    assert "The warranty excludes plating" in hit["snippet"]
+
+
 def test_parked_copies_are_background(tmp_path):
     kb = _kb(tmp_path)
     _node(kb, "projects/keeper", "# Keeper\n\nThe zebra protocol owner.\n")

@@ -35,6 +35,8 @@ sessions — contacts, projects, meeting notes, research — in a structured, na
 kvault needs no API keys, no hosted service, no database: any agent that can run shell
 commands can use it.
 
+A Git-backed vault can report new and corrected captures since a previous review. [Review committed changes](docs/reviewing-changes.md)
+
 ## How it works
 
 - **A node is a directory** containing a single `_summary.md` — YAML frontmatter plus

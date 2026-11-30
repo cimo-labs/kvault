@@ -2,6 +2,15 @@
 
 All notable changes to `knowledgevault` are documented in this file.
 
+## Unreleased
+
+### Added
+
+- `events checkpoint` and `events changes` let a reviewer follow newly committed
+  captures, including late imports, corrections and removals. An optional literal
+  match returns a bounded, attributable passage for an open question. The same
+  operations are available through `kvault_events`. [Review guide](docs/reviewing-changes.md)
+
 ## 0.17.4 - 2026-11-29
 
 ### Changed

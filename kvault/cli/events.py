@@ -87,6 +87,95 @@ def events_group() -> None:
     """Inspect and resolve captured events."""
 
 
+@events_group.command("checkpoint")
+@common_options
+@click.pass_context
+def event_checkpoint_cmd(ctx: click.Context, kb_root: Optional[Path], as_json: bool) -> None:
+    """Get the current committed revision for the next journal review."""
+    from kvault.core.event_changes import event_checkpoint
+
+    apply_common_options(ctx, kb_root=kb_root, as_json=as_json)
+    result = event_checkpoint(resolve_kb_root(ctx))
+    if ctx.obj.get("as_json"):
+        output_json(result)
+        if not result["success"]:
+            ctx.exit(1)
+    elif result["success"]:
+        click.echo(result["commit"])
+    else:
+        raise click.ClickException(result["error"])
+
+
+@events_group.command("changes")
+@click.option("--after-commit", required=True, help="Full Git commit ID of the last review")
+@click.option("--through-commit", help="Full commit ID to review through (default: checkout HEAD)")
+@click.option("--expected-match-sha256", help="The match_sha256 returned by the preceding page")
+@click.option(
+    "--match",
+    multiple=True,
+    help="Require this literal word or phrase in new evidence (repeatable)",
+)
+@click.option("--passage-chars", type=click.IntRange(80, 2400), default=360, show_default=True)
+@click.option("--max-bytes", type=click.IntRange(1024, 128000), default=4000, show_default=True)
+@click.option("--limit", type=click.IntRange(1, 50), default=10, show_default=True)
+@click.option("--offset", type=click.IntRange(0), default=0, show_default=True)
+@common_options
+@click.pass_context
+def event_changes_cmd(
+    ctx: click.Context,
+    after_commit: str,
+    through_commit: Optional[str],
+    expected_match_sha256: Optional[str],
+    match: Tuple[str, ...],
+    passage_chars: int,
+    max_bytes: int,
+    limit: int,
+    offset: int,
+    kb_root: Optional[Path],
+    as_json: bool,
+) -> None:
+    """List captures added, updated or removed between two committed snapshots."""
+    from kvault.core.event_changes import event_changes
+
+    apply_common_options(ctx, kb_root=kb_root, as_json=as_json)
+    result = event_changes(
+        resolve_kb_root(ctx),
+        after_commit,
+        through_commit=through_commit,
+        expected_match_sha256=expected_match_sha256,
+        match=list(match),
+        passage_chars=passage_chars,
+        max_bytes=max_bytes,
+        limit=limit,
+        offset=offset,
+    )
+    if ctx.obj.get("as_json"):
+        output_json(result)
+        if not result["success"]:
+            ctx.exit(1)
+    elif not result["success"]:
+        raise click.ClickException(result["error"])
+    else:
+        click.echo(f"{result['total_changes']} changed captures through {result['through_commit']}")
+        if "total_matches" in result:
+            click.echo(f"{result['total_matches']} matching sources")
+        for row in result["changes"]:
+            click.echo(f"  {row['change']:7}  {row['event_id']}")
+            if row.get("passage"):
+                click.echo(f"    {row['passage']}")
+            elif row.get("passage_omitted"):
+                click.echo(f"    Passage omitted ({row['passage_omitted']})")
+        if result["next_offset"] is not None:
+            flags = f"--through-commit {result['through_commit']} --offset {result['next_offset']}"
+            if "match_sha256" in result:
+                flags += f" --expected-match-sha256 {result['match_sha256']}"
+            click.echo(f"Continue the same query with {flags}")
+        if not result["complete"]:
+            click.echo(f"Some archive entries were unavailable: {result['skipped']}")
+        if result.get("matched_source_exclusions"):
+            click.echo(f"Source exclusions: {result['matched_source_exclusions']}")
+
+
 @events_group.command("list")
 @click.option(
     "--status",

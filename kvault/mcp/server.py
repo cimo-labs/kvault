@@ -43,7 +43,7 @@ except ImportError:  # pragma: no cover - exercised when optional extra is absen
 KVAULT_KB_ROOT_ENV = "KVAULT_KB_ROOT"
 #: Enums in the tool schemas, so an MCP-only agent sees the allowed values.
 ParentsMode = Literal["none", "gist", "immediate", "all"]
-EventAction = Literal["list", "show", "resolve", "retract"]
+EventAction = Literal["list", "show", "resolve", "retract", "changes", "checkpoint"]
 #: "promoted" is not offered: promotion is a node write (kvault_write_node
 #: event_ids), which stamps provenance; resolving as promoted by hand did not.
 EventOutcome = Literal["journal_only", "duplicate", "no_op", "rejected"]
@@ -1229,13 +1229,28 @@ def create_server(kb_root: Path | str, legacy_tools: Optional[bool] = None) -> A
         reason: Optional[str] = None,
         superseded_by: Optional[str] = None,
         kg_root: Optional[str] = None,
+        after_commit: Optional[str] = None,
+        through_commit: Optional[str] = None,
+        offset: int = 0,
+        match: Optional[List[str]] = None,
+        passage_chars: int = 360,
+        max_bytes: int = 4000,
+        expected_match_sha256: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """List, show, resolve or retract captured events.
+        """Read or update captured events.
 
         - list: newest first, `status` pending (default), resolved, retracted
           or null for all; `limit` (0 = all; check total_matched); `since`
           YYYY-MM-DD.
         - show: one event with its full body (`event_id`).
+        - checkpoint: return the current committed revision to start a review.
+        - changes: list committed capture ID and blob changes after `after_commit`
+          (full Git commit ID), through `through_commit` (defaults to HEAD).
+          Continue with the returned through_commit and next_offset. A later
+          commit can admit earlier correspondence. Supply `match` with up to eight
+          literal phrases to read a bounded passage of new evidence. A matched
+          continuation needs the preceding match_sha256 as expected_match_sha256.
+          Every phrase must match. Updates to filing metadata alone are skipped.
         - resolve: close an event that needs no node write, with `outcome`
           (journal_only, duplicate, no_op, rejected) and a factual `note`.
           Promote into a node with kvault_write_node(event_ids=[...]) instead.
@@ -1247,8 +1262,38 @@ def create_server(kb_root: Path | str, legacy_tools: Optional[bool] = None) -> A
         if err:
             return err
         assert root is not None
+        if action != "changes" and (
+            after_commit is not None
+            or through_commit is not None
+            or offset
+            or match is not None
+            or passage_chars != 360
+            or expected_match_sha256 is not None
+            or max_bytes != 4000
+        ):
+            return error_response(
+                ErrorCode.VALIDATION_ERROR, "Commit and passage options apply only to changes"
+            )
         if action == "list":
             return ev.list_events(root, status=status or None, limit=limit, since=since)
+        if action == "checkpoint":
+            from kvault.core.event_changes import event_checkpoint
+
+            return event_checkpoint(root)
+        if action == "changes":
+            from kvault.core.event_changes import event_changes
+
+            return event_changes(
+                root,
+                after_commit or "",
+                through_commit=through_commit,
+                limit=limit,
+                offset=offset,
+                match=match,
+                passage_chars=passage_chars,
+                max_bytes=max_bytes,
+                expected_match_sha256=expected_match_sha256,
+            )
         if not event_id:
             return error_response(ErrorCode.VALIDATION_ERROR, f"action={action} needs event_id")
         if action == "show":

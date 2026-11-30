@@ -193,12 +193,13 @@ def test_direct_reference_retains_the_first_slash_separated_item(tmp_path):
     assert "PO20/PO30 both received" in hit["snippet"]
 
 
-def test_direct_dimension_does_not_select_a_fraction_as_an_exact_dimension(tmp_path):
+@pytest.mark.parametrize("other", ["0.48mm", ".48mm", "-48mm"])
+def test_direct_dimension_keeps_fractional_and_signed_measurements_distinct(tmp_path, other):
     kb = _kb(tmp_path)
     _node(
         kb,
         "reviews",
-        "The shim was 0.48mm thick."
+        f"The shim measured {other}."
         + " Older measurement records." * 12
         + " A 48mm fixture is required.",
     )

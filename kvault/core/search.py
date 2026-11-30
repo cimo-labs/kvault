@@ -669,8 +669,9 @@ def _reference_pattern(query: str) -> Optional[Pattern[str]]:
         return None
     # Slash-separated codes can each name an item. A suffix or decimal
     # belongs to its neighbor: RV-314-B is not RV-314, and 0.48mm is not 48mm.
+    start = r"(?<![a-z0-9.+-])" if query[0].isdigit() else r"(?<![a-z0-9])"
     return re.compile(
-        r"(?<![a-z0-9])(?<![a-z0-9][-_.])" + re.escape(query) + r"(?![a-z0-9]|[-_.][a-z0-9])",
+        start + r"(?<![a-z0-9][-_.])" + re.escape(query) + r"(?![a-z0-9]|[-_.][a-z0-9])",
         re.I | re.ASCII,
     )
 

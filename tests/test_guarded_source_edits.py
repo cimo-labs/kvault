@@ -3,13 +3,14 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
-from threading import Barrier
+from threading import Barrier, Event
 
 from click.testing import CliRunner
 
 from kvault.cli.main import cli
 from kvault.core import operations as ops
 from kvault.core.events import capture_event, get_event
+from kvault.core.locks import KBWriteLock
 
 
 def digest(path):
@@ -81,6 +82,38 @@ def test_competing_clients_on_one_revision_have_one_winner(empty_kb):
         if not row["success"]
     )
     assert "Independent appendix." in file.read_text()
+
+
+def test_waiting_mark_preserves_a_successful_guarded_edit(empty_kb, monkeypatch):
+    path, file = setup_leaf(empty_kb)
+    expected = digest(file)
+    mark_waiting = Event()
+    try_acquire = KBWriteLock._try_acquire
+
+    def observe_contention(lock):
+        acquired, broke = try_acquire(lock)
+        if not acquired:
+            mark_waiting.set()
+        return acquired, broke
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with KBWriteLock(empty_kb):
+            monkeypatch.setattr(KBWriteLock, "_try_acquire", observe_contention)
+            marking = pool.submit(ops.mark_node, empty_kb, path, verify_by="2030-06-01")
+            assert mark_waiting.wait(timeout=5)
+            edited = ops.write_node(
+                empty_kb,
+                path,
+                patches=replace("Initial terms", "Revised terms"),
+                expected_sha256=expected,
+            )
+            assert edited["success"]
+        marked = marking.result(timeout=5)
+
+    assert marked["success"] and marked["decisions"]["verify_by"] == "2030-06-01"
+    node = ops.read_node(empty_kb, path)
+    assert node["content"] == "Revised terms. Independent appendix."
+    assert str(node["meta"]["verify_by"]) == "2030-06-01"
 
 
 def test_preflight_checks_all_guarded_rollups_before_writing(empty_kb):

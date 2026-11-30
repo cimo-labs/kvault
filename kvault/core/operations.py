@@ -3184,6 +3184,27 @@ def mark_node(
             due = dc.parse_verify_by(verify_by)
         except ValueError as exc:
             return error_response(ErrorCode.VALIDATION_ERROR, str(exc))
+    # Mark writes the body back unchanged. Read it under the same lock as the
+    # write so a concurrent edit cannot be replaced by an older body.
+    with KBWriteLock(kg_root) as lock:
+        result = _mark_node_locked(
+            kg_root, path, distinct_from, max_children, series_ok, clear, due
+        )
+    if result.get("success"):
+        for lock_note in _lock_notes(lock):
+            nt.attach_note(result, lock_note)
+    return result
+
+
+def _mark_node_locked(
+    kg_root: Path,
+    path: str,
+    distinct_from: Optional[List[str]],
+    max_children: Optional[int],
+    series_ok: Optional[bool],
+    clear: bool,
+    due: Optional[str],
+) -> Dict[str, Any]:
     raw = _read_node_raw(kg_root, path)
     if raw is None:
         return error_response(ErrorCode.NOT_FOUND, f"Node doesn't exist: {path}")

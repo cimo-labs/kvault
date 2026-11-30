@@ -2,7 +2,7 @@
 
 All notable changes to `knowledgevault` are documented in this file.
 
-## Unreleased
+## 0.17.4 - 2026-11-29
 
 ### Added
 
@@ -21,12 +21,12 @@ All notable changes to `knowledgevault` are documented in this file.
 
 - Concurrent threads now take turns at the vault write lock. A writer can
   reacquire its own lock while applying a revision-checked edit.
+- `mark` reads the current note while holding the write lock. Recording a
+  decision could previously restore the old body after a concurrent edit.
 
 - Searching for an alphanumeric reference such as `RV-314` now previews its
   complete spelling when it occurs in the note. A nearby variant such as
   `RV-314-B` could previously supply the preview for the requested item.
-
-## 0.17.4 - 2026-11-29
 
 ### Changed
 

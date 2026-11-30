@@ -1,3 +1,4 @@
 global-exclude *.py[cod]
+include docs/reviewing-changes.md
 global-exclude __pycache__
 prune kvault/templates/__pycache__

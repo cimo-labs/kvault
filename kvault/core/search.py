@@ -8,15 +8,17 @@ from __future__ import annotations
 
 import math
 import re
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Pattern, Sequence, Set, Tuple
 
 from kvault.core import notes as nt
 from kvault.core import structure as st
 from kvault.core.conventions import is_background_child
 from kvault.core.frontmatter import parse_frontmatter
+from kvault.core.literal_reference import reference_pattern
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _H_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*$", re.MULTILINE)
@@ -158,8 +160,8 @@ def search_nodes(
     descendant's fact: its matched fields are body/headings only, and a kept
     strict descendant — not a background child such as ``deep_context/`` —
     scores at least half as much. Anchored matches (path/title/aliases) are
-    never collapsed. ``kinds`` and ``path_prefix`` filter after scoring so
-    IDF stays corpus-wide.
+    never collapsed. ``kinds`` and ``path_prefix`` restrict individual
+    document scoring. IDF stays corpus-wide.
     """
     query = query.strip()
     if not query:
@@ -175,20 +177,24 @@ def search_nodes(
     query_tokens = _tokens(query)
     if not query_tokens:
         return {"query": query, "count": 0, "total_matched": 0, "results": []}
+    reference = reference_pattern(query)
 
-    idf = _idf(documents, query_tokens)
+    wanted_kinds = {k.strip().lower() for k in kinds or () if k and k.strip()}
+    prefix = _normalize_prefix(path_prefix)
+    candidates = documents
+    if wanted_kinds:
+        candidates = [doc for doc in candidates if doc.kind in wanted_kinds]
+    if prefix is not None and prefix != ".":
+        candidates = [doc for doc in candidates if _under_prefix(doc.path, prefix)]
+
+    # Keep scores comparable across scopes. Only eligible nodes need an individual score.
+    idf = _idf(documents, query_tokens) if candidates else {}
     scored: List[Tuple[float, SearchDocument, Set[str]]] = []
-    for doc in documents:
+    for doc in candidates:
         score, matched_fields = _score_document(doc, query, query_tokens, idf)
         if score > 0:
             scored.append((score, doc, matched_fields))
 
-    wanted_kinds = {k.strip().lower() for k in kinds or () if k and k.strip()}
-    prefix = _normalize_prefix(path_prefix)
-    if wanted_kinds:
-        scored = [item for item in scored if item[1].kind in wanted_kinds]
-    if prefix is not None:
-        scored = [item for item in scored if _under_prefix(item[1].path, prefix)]
     collapsed_by: Dict[str, str] = {}
     if collapse:
         scored, collapsed_by = _collapse_ancestors(scored, page_size=limit)
@@ -226,7 +232,7 @@ def search_nodes(
                 title=doc.title,
                 score=round(score, 3),
                 matched_fields=sorted(matched_fields),
-                snippet=_snippet(doc, query_tokens, max_chars=snippet_max),
+                snippet=_snippet(doc, query_tokens, reference, max_chars=snippet_max),
                 summary_path=doc.summary_path,
                 last_updated=doc.last_updated,
                 content=content,
@@ -602,10 +608,17 @@ def _score_document(
         "headings": (headings_norm, 4.0),
         "body": (body_norm, 1.0),
     }
+    # Normalization already separates the original tokens with single spaces.
+    # Count only the words this query needs, once per field.
+    wanted = set(query_tokens)
+    field_counts = [
+        (field_name, weight, Counter(word for word in field_text.split() if word in wanted))
+        for field_name, (field_text, weight) in fields.items()
+    ]
     for token in query_tokens:
         token_idf = idf.get(token, 1.0)
-        for field_name, (field_text, weight) in fields.items():
-            count = _tokens(field_text).count(token)
+        for field_name, weight, counts in field_counts:
+            count = counts[token]
             if count:
                 matched_fields.add(field_name)
                 score += token_idf * weight * (count / (count + 1.2))
@@ -636,22 +649,20 @@ def _phrase_score(
 
 def _idf(documents: Sequence[SearchDocument], query_tokens: Sequence[str]) -> Dict[str, float]:
     n = max(len(documents), 1)
-    values: Dict[str, float] = {}
-    for token in set(query_tokens):
-        df = 0
-        for doc in documents:
-            corpus = " ".join(
-                [doc.path, doc.title, " ".join(doc.aliases), " ".join(doc.headings), doc.content]
-            )
-            if token in set(_tokens(corpus)):
-                df += 1
-        values[token] = math.log((n + 1) / (df + 1)) + 1.0
-    return values
+    wanted = set(query_tokens)
+    frequencies: Counter[str] = Counter()
+    for doc in documents:
+        corpus = " ".join(
+            [doc.path, doc.title, " ".join(doc.aliases), " ".join(doc.headings), doc.content]
+        )
+        frequencies.update(wanted.intersection(_tokens(corpus)))
+    return {token: math.log((n + 1) / (frequencies[token] + 1)) + 1.0 for token in wanted}
 
 
 def _snippet(
     doc: SearchDocument,
     query_tokens: Sequence[str],
+    reference: Optional[Pattern[str]],
     max_chars: int = _SNIPPET_MAX_CHARS,
 ) -> str:
     if max_chars <= 0:
@@ -668,7 +679,9 @@ def _snippet(
     def match_tokens(pattern: str) -> Optional[re.Match[str]]:
         return re.search(r"(?<![a-z0-9])(?:" + pattern + r")(?![a-z0-9])", text, re.I | re.ASCII)
 
-    match = match_tokens(r"[^a-z0-9]+".join(query_tokens))
+    match = reference.search(text) if reference is not None else None
+    if match is None:
+        match = match_tokens(r"[^a-z0-9]+".join(query_tokens))
     if match is None and len(query_tokens) > 1:
         match = match_tokens("|".join(query_tokens))
     first, last = match.span() if match else (0, 0)

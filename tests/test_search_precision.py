@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from kvault.core import operations as ops
+from kvault.core import search
 
 
 def _node(kb: Path, rel: str, body: str) -> None:
@@ -32,6 +33,67 @@ def _kb(tmp_path: Path) -> Path:
 
 def _paths(result):
     return [r["path"] for r in result["results"]]
+
+
+def test_repeated_query_terms_keep_their_score_weight(tmp_path):
+    kb = _kb(tmp_path)
+    _node(kb, "projects/first", "# First\n\nQuartz.")
+    _node(kb, "projects/second", "# Second\n\nBasalt.")
+
+    both = ops.search_nodes(kb, "quartz basalt")
+    assert both["results"][0]["score"] == both["results"][1]["score"]
+    assert _paths(ops.search_nodes(kb, "basalt QUARTZ/quartz"))[0] == "projects/first"
+    assert _paths(ops.search_nodes(kb, "quartz BASALT/basalt"))[0] == "projects/second"
+
+
+def test_more_query_terms_do_not_retokenize_the_same_note(tmp_path, monkeypatch):
+    kb = _kb(tmp_path)
+    _node(kb, "projects/minerals", "# Samples\n\nQuartz grains from the creekbed.")
+    tokenize = search._tokens
+    note_scans = 0
+
+    def count_note_scans(text):
+        nonlocal note_scans
+        if "creekbed" in text:
+            note_scans += 1
+        return tokenize(text)
+
+    monkeypatch.setattr(search, "_tokens", count_note_scans)
+    result = ops.search_nodes(kb, "quartz", collapse=False)
+    assert _paths(result) == ["projects/minerals"]
+    single_word_scans = note_scans
+    note_scans = 0
+    result = ops.search_nodes(kb, "quartz basalt shale feldspar", collapse=False)
+    assert _paths(result) == ["projects/minerals"]
+    assert note_scans <= single_word_scans
+
+
+def test_scoped_search_scores_only_eligible_nodes_with_vault_wide_weights(tmp_path, monkeypatch):
+    kb = _kb(tmp_path)
+    _node(kb, "projects/a", "# First\n\nQuartz.")
+    _node(kb, "projects/b", "# Second\n\nQuartz.")
+    _node(kb, "projects_old", "# Old projects\n\nQuartz.")
+
+    unfiltered = ops.search_nodes(kb, "quartz", collapse=False)
+    expected = [row for row in unfiltered["results"] if row["path"].startswith("projects/")]
+    assert len(expected) == 2
+    score_document = search._score_document
+    scored_paths = []
+
+    def record_score(doc, *args):
+        scored_paths.append(doc.path)
+        return score_document(doc, *args)
+
+    monkeypatch.setattr(search, "_score_document", record_score)
+    scoped = ops.search_nodes(
+        kb, "quartz", kinds=["entity"], path_prefix="projects", collapse=False
+    )
+    assert scoped["results"] == expected
+    assert sorted(scored_paths) == ["projects/a", "projects/b"]
+
+    scored_paths.clear()
+    assert ops.search_nodes(kb, "quartz", path_prefix="missing")["results"] == []
+    assert scored_paths == []
 
 
 def test_short_queries_match_whole_words_only(tmp_path):
@@ -93,6 +155,71 @@ def test_snippet_omits_an_overlong_word_instead_of_making_a_new_label(tmp_path):
     for budget in range(10):
         hit = ops.search_nodes(kb, "unapproved", snippet_chars=budget)["results"][0]
         assert hit["snippet"] == "..."[:budget]
+
+
+@pytest.mark.parametrize("neighbor", ["RV-314-B", "old_RV-314", "RV-314_5", "RV314-X"])
+def test_direct_reference_preview_distinguishes_a_neighbor(tmp_path, neighbor):
+    kb = _kb(tmp_path)
+    reference = "RV314" if neighbor.startswith("RV314") else "RV-314"
+    _node(
+        kb,
+        "reviews",
+        f"# Review\n\n{neighbor} was released."
+        + " Earlier notes for another item." * 14
+        + f" ({reference}) remains on hold pending inspection.",
+    )
+    hit = ops.search_nodes(kb, reference.lower(), compact=True)["results"][0]
+    assert f"({reference}) remains on hold" in hit["snippet"]
+    assert neighbor not in hit["snippet"]
+
+
+def test_reference_preview_keeps_the_normalized_match_when_literal_is_absent(tmp_path):
+    kb = _kb(tmp_path)
+    _node(kb, "reviews", "# Review\n\n" + "Earlier notes. " * 32 + "RV / 314 awaits inspection.")
+    hit = ops.search_nodes(kb, "RV-314", compact=True)["results"][0]
+    assert "RV / 314 awaits inspection." in hit["snippet"]
+
+
+def test_direct_reference_retains_the_first_slash_separated_item(tmp_path):
+    kb = _kb(tmp_path)
+    _node(
+        kb,
+        "reviews",
+        "PO20/PO30 both received on Tuesday."
+        + " Older purchasing records." * 12
+        + " PO20 was requested last month.",
+    )
+    hit = ops.search_nodes(kb, "PO20", compact=True)["results"][0]
+    assert "PO20/PO30 both received" in hit["snippet"]
+
+
+@pytest.mark.parametrize("other", ["0.48mm", ".48mm", "-48mm"])
+def test_direct_dimension_keeps_fractional_and_signed_measurements_distinct(tmp_path, other):
+    kb = _kb(tmp_path)
+    _node(
+        kb,
+        "reviews",
+        f"The shim measured {other}."
+        + " Older measurement records." * 12
+        + " A 48mm fixture is required.",
+    )
+    hit = ops.search_nodes(kb, "48mm", compact=True)["results"][0]
+    assert "48mm fixture is required" in hit["snippet"]
+
+
+def test_reference_in_a_longer_question_keeps_the_query_preview(tmp_path):
+    kb = _kb(tmp_path)
+    _node(
+        kb,
+        "reviews",
+        "# Conditions\nThe warranty excludes plating."
+        + " Other information on finishes." * 12
+        + " Legacy QP-134 costs $140.",
+    )
+    hit = ops.search_nodes(kb, "Does the warranty include plating, as on QP-134?", compact=True)[
+        "results"
+    ][0]
+    assert "The warranty excludes plating" in hit["snippet"]
 
 
 def test_parked_copies_are_background(tmp_path):

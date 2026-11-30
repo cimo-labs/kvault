@@ -21,6 +21,7 @@ from kvault.cli._helpers import (
     verbosity_options,
 )
 from kvault.cli.render import render_notes
+from kvault.core.json_pages import DEFAULT_BYTES
 from kvault.core import operations as ops
 
 
@@ -134,9 +135,49 @@ def read_entity(
         click.echo(result.get("content", ""))
 
 
+@click.command("source")
+@click.argument("path")
+@click.option(
+    "--offset",
+    type=int,
+    default=0,
+    show_default=True,
+    help="Unicode character offset in the raw Markdown.",
+)
+@click.option("--max-bytes", type=int, default=DEFAULT_BYTES, show_default=True)
+@click.option(
+    "--expected-sha256", help="The exact file revision returned by the first source page."
+)
+@common_options
+@click.pass_context
+def read_source(
+    ctx: click.Context,
+    path: str,
+    offset: int,
+    max_bytes: int,
+    expected_sha256: Optional[str],
+    kb_root: Optional[Path],
+    as_json: bool,
+) -> None:
+    """Read stored frontmatter and body in bounded, revision-checked JSON pages."""
+    apply_common_options(ctx, kb_root=kb_root, as_json=as_json)
+    result = ops.read_source_page(
+        resolve_kb_root(ctx),
+        path,
+        offset=offset,
+        max_bytes=max_bytes,
+        expected_sha256=expected_sha256,
+    )
+    output_json(result)
+    if not result["success"]:
+        ctx.exit(1)
+
+
 @click.command("write")
 @click.argument("path")
 @click.option("--create", is_flag=True, help="Create new entity (fail if exists)")
+@click.option("--expected-sha256", help="Require the exact stored Markdown revision from source")
+@click.option("--compact", is_flag=True, help="Omit ancestor documents; keep paths and decisions")
 @click.option("--reasoning", default=None, help="Reasoning for auto-journal logging")
 @click.option("--journal-source", default=None, help="Override source for journal entry")
 @click.option(
@@ -170,6 +211,8 @@ def write_entity(
     ctx: click.Context,
     path: str,
     create: bool,
+    expected_sha256: Optional[str],
+    compact: bool,
     reasoning: Optional[str],
     journal_source: Optional[str],
     event_ids: tuple,
@@ -219,10 +262,15 @@ def write_entity(
         new_root=new_root,
         allow_similar=allow_similar,
         patches=patches,
+        expected_sha256=expected_sha256,
     )
     record_op(kb_root, "write", result, started)
-    if ctx.obj.get("as_json"):
+    if compact:
+        result.pop("ancestors", None)
+    if compact or ctx.obj.get("as_json"):
         output_json(result)
+        if not result.get("success") and (compact or expected_sha256 is not None):
+            ctx.exit(1)
     else:
         if result.get("success"):
             if result.get("created"):

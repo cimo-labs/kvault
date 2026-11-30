@@ -16,11 +16,12 @@ from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import click
 import pydantic_core
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, StrictInt
 
 from kvault.core import events as ev
 from kvault.core import notes as nt
 from kvault.core import operations as ops
+from kvault.core.json_pages import DEFAULT_BYTES
 from kvault.core.check import (
     DEFAULT_MAX_CHILDREN,
     DEFAULT_MAX_FINDINGS,
@@ -43,11 +44,11 @@ except ImportError:  # pragma: no cover - exercised when optional extra is absen
 KVAULT_KB_ROOT_ENV = "KVAULT_KB_ROOT"
 #: Enums in the tool schemas, so an MCP-only agent sees the allowed values.
 ParentsMode = Literal["none", "gist", "immediate", "all"]
-EventAction = Literal["list", "show", "resolve", "retract"]
+EventAction = Literal["list", "show", "resolve", "retract", "changes", "checkpoint"]
 #: "promoted" is not offered: promotion is a node write (kvault_write_node
 #: event_ids), which stamps provenance; resolving as promoted by hand did not.
 EventOutcome = Literal["journal_only", "duplicate", "no_op", "rejected"]
-EventStatus = Literal["pending", "resolved", "retracted"]
+EventStatus = Literal["default", "pending", "resolved", "retracted"]
 BatchParentsMode = Literal["none", "gist"]
 
 
@@ -70,6 +71,7 @@ class SummaryUpdate(BaseModel):
     content: Optional[str] = None
     patches: Optional[List[Patch]] = None
     meta: Optional[Dict[str, Any]] = None
+    expected_sha256: Optional[str] = None
 
 
 _NOT_UTF8 = "could not be read (not UTF-8, or no permission); check its _summary.md"
@@ -462,7 +464,27 @@ LEGACY_TOOLS = (
 KVAULT_MCP_LEGACY_TOOLS_ENV = "KVAULT_MCP_LEGACY_TOOLS"
 
 
-def _forbid_unknown_arguments(server: Any) -> None:
+def _preserve_literal_arguments(metadata: Any) -> None:
+    """Let the SDK decode structured arguments while preserving literal and strict scalars."""
+    original = metadata.pre_parse_json
+    literal_fields = {
+        name
+        for name, field in metadata.arg_model.model_fields.items()
+        if field.annotation in (str, Optional[str], StrictInt, Optional[StrictInt])
+    }
+
+    def parse(data: Dict[str, Any]) -> Dict[str, Any]:
+        # Some supported FastMCP releases parse even a literal "null" or
+        # a decimal identifier as JSON before Pydantic sees the argument.
+        literal = {k: v for k, v in data.items() if k in literal_fields and isinstance(v, str)}
+        structured = {k: v for k, v in data.items() if k not in literal}
+        return {**original(structured), **literal}
+
+    # This metadata belongs to one registered tool in this server instance.
+    object.__setattr__(metadata, "pre_parse_json", parse)
+
+
+def _configure_tool_arguments(server: Any) -> None:
     """Reject argument names a tool does not have (0.17).
 
     FastMCP drops unknown keys, so `budget=2000` on kvault_read_nodes ran at
@@ -477,6 +499,7 @@ def _forbid_unknown_arguments(server: Any) -> None:
         if model is None:
             continue
         try:
+            _preserve_literal_arguments(tool.fn_metadata)
             model.model_config["extra"] = "forbid"
             model.model_rebuild(force=True)
             tool.parameters = _inline_refs(model.model_json_schema(by_alias=True))
@@ -667,14 +690,34 @@ def create_server(kb_root: Path | str, legacy_tools: Optional[bool] = None) -> A
         path: str,
         parents: ParentsMode = "none",
         kg_root: Optional[str] = None,
+        source: bool = False,
+        offset: Optional[StrictInt] = None,
+        max_bytes: Optional[StrictInt] = None,
+        expected_sha256: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Read a node. parents='gist' adds every ancestor as {path, title, gist} (a few
         hundred bytes); 'immediate'|'all' add full parent documents (can be tens of KB).
-        To read several nodes use kvault_read_nodes."""
+        To read several nodes use kvault_read_nodes. Set source=true to page through
+        exact stored Markdown. Continue at next_offset using the returned sha256."""
         root, err = _tool_root(bound_root, kg_root)
         if err:
             return err
         assert root is not None
+        if source:
+            if parents != "none":
+                return error_response(ErrorCode.VALIDATION_ERROR, "source reads a single node")
+            return ops.read_source_page(
+                root,
+                path,
+                offset=0 if offset is None else offset,
+                max_bytes=DEFAULT_BYTES if max_bytes is None else max_bytes,
+                expected_sha256=expected_sha256,
+            )
+        if offset is not None or max_bytes is not None or expected_sha256 is not None:
+            return error_response(
+                ErrorCode.VALIDATION_ERROR,
+                "offset, max_bytes and expected_sha256 require source=true",
+            )
         if parents not in ops.PARENTS_MODES:
             return error_response(ErrorCode.VALIDATION_ERROR, _PARENTS_ERROR)
         try:
@@ -802,6 +845,7 @@ def create_server(kb_root: Path | str, legacy_tools: Optional[bool] = None) -> A
         event_ids: Optional[List[str]] = None,
         patches: Optional[List[Patch]] = None,
         kg_root: Optional[str] = None,
+        expected_sha256: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create or update any node summary.
 
@@ -809,6 +853,7 @@ def create_server(kb_root: Path | str, legacy_tools: Optional[bool] = None) -> A
         `[{old_str, new_str}]`, each old_str matching the current body
         (without frontmatter) exactly once, applied in order; any miss writes
         nothing. A patch sends only what changes instead of the whole body.
+        Pass the sha256 returned by a source read as expected_sha256 to guard the revision.
 
         `event_ids` promotes captured events (kvault_capture) into this node in
         the same write: each must be pending, the node's source_refs gain
@@ -855,6 +900,7 @@ def create_server(kb_root: Path | str, legacy_tools: Optional[bool] = None) -> A
             allow_similar=allow_similar,
             event_ids=event_ids,
             patches=[p.model_dump() for p in patches] if patches is not None else None,
+            expected_sha256=expected_sha256,
         )
         _record("write", result, started)
         return _strip_ancestors(result, ancestors)
@@ -1221,7 +1267,7 @@ def create_server(kb_root: Path | str, legacy_tools: Optional[bool] = None) -> A
     def kvault_events(
         action: EventAction = "list",
         event_id: Optional[str] = None,
-        status: Optional[EventStatus] = "pending",
+        status: Optional[EventStatus] = "default",
         limit: int = 10,
         since: Optional[str] = None,
         outcome: Optional[EventOutcome] = None,
@@ -1229,13 +1275,31 @@ def create_server(kb_root: Path | str, legacy_tools: Optional[bool] = None) -> A
         reason: Optional[str] = None,
         superseded_by: Optional[str] = None,
         kg_root: Optional[str] = None,
+        after_commit: Optional[str] = None,
+        through_commit: Optional[str] = None,
+        offset: int = 0,
+        match: Optional[List[str]] = None,
+        together: bool = False,
+        passage_chars: int = 360,
+        max_bytes: int = 4000,
+        expected_match_sha256: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """List, show, resolve or retract captured events.
+        """Read or update captured events.
 
-        - list: newest first, `status` pending (default), resolved, retracted
+        - list: newest first, `status` default selects pending; use resolved, retracted
           or null for all; `limit` (0 = all; check total_matched); `since`
           YYYY-MM-DD.
         - show: one event with its full body (`event_id`).
+        - checkpoint: return the current committed revision to start a review.
+        - changes: list committed capture ID and blob changes after `after_commit`
+          (full Git commit ID), through `through_commit` (defaults to HEAD).
+          Continue with the returned through_commit and next_offset. A later
+          commit can admit earlier correspondence. Supply `match` with up to eight
+          literal phrases to read a bounded passage of new evidence. A matched
+          continuation needs the preceding match_sha256 as expected_match_sha256.
+          Use together=true to require every phrase inside the same bounded passage.
+          Otherwise match_outside_passage gives the zero-based positions of phrases
+          found elsewhere. Updates to filing metadata alone are skipped.
         - resolve: close an event that needs no node write, with `outcome`
           (journal_only, duplicate, no_op, rejected) and a factual `note`.
           Promote into a node with kvault_write_node(event_ids=[...]) instead.
@@ -1247,8 +1311,53 @@ def create_server(kb_root: Path | str, legacy_tools: Optional[bool] = None) -> A
         if err:
             return err
         assert root is not None
+        if action != "changes" and (
+            after_commit is not None
+            or through_commit is not None
+            or offset
+            or match is not None
+            or together
+            or passage_chars != 360
+            or expected_match_sha256 is not None
+            or max_bytes != 4000
+        ):
+            return error_response(
+                ErrorCode.VALIDATION_ERROR, "Commit and passage options apply only to changes"
+            )
+        if action in ("changes", "checkpoint") and (
+            status != "default"
+            or any(
+                value is not None
+                for value in (event_id, since, outcome, note, reason, superseded_by)
+            )
+            or (action == "checkpoint" and limit != 10)
+        ):
+            return error_response(
+                ErrorCode.VALIDATION_ERROR, "Event list and write options do not apply to this read"
+            )
         if action == "list":
-            return ev.list_events(root, status=status or None, limit=limit, since=since)
+            return ev.list_events(
+                root, status="pending" if status == "default" else status, limit=limit, since=since
+            )
+        if action == "checkpoint":
+            from kvault.core.event_changes import event_checkpoint
+
+            return event_checkpoint(root)
+        if action == "changes":
+            from kvault.core.event_changes import event_changes
+
+            return event_changes(
+                root,
+                after_commit or "",
+                through_commit=through_commit,
+                limit=limit,
+                offset=offset,
+                match=match,
+                together=together,
+                passage_chars=passage_chars,
+                max_bytes=max_bytes,
+                expected_match_sha256=expected_match_sha256,
+            )
         if not event_id:
             return error_response(ErrorCode.VALIDATION_ERROR, f"action={action} needs event_id")
         if action == "show":
@@ -1548,7 +1657,7 @@ def create_server(kb_root: Path | str, legacy_tools: Optional[bool] = None) -> A
         rows = OpLog(root, session_id=server_session).tail(limit=limit, session=session)
         return success_response({"count": len(rows), "ops": rows})
 
-    _forbid_unknown_arguments(server)
+    _configure_tool_arguments(server)
     return server
 
 

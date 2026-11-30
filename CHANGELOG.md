@@ -2,6 +2,42 @@
 
 All notable changes to `knowledgevault` are documented in this file.
 
+## 0.17.4 - 2026-11-29
+
+### Added
+
+- `source` returns exact Markdown in size-bounded pages with a revision digest.
+  `write --expected-sha256` and guarded `update-summaries` items use that digest
+  to decline stale edits. `write --compact` retains ancestor paths and the
+  outcome of the write. `capabilities` lists the optional CLI features.
+
+- `events checkpoint` and `events changes` let a reviewer follow newly committed
+  captures, including late imports, corrections and removals. An optional literal
+  match returns a bounded, attributable passage for an open question. Use
+  `--together` to keep a reference and its requested field visible in one passage. The same
+  operations are available through `kvault_events`. [Review guide](docs/reviewing-changes.md)
+
+### Fixed
+
+- Concurrent threads now take turns at the vault write lock. A writer can
+  reacquire its own lock while applying a revision-checked edit.
+- `mark` reads the current note while holding the write lock. Recording a
+  decision could previously restore the old body after a concurrent edit.
+- A full-body `write` merges frontmatter under the same lock. It preserves
+  decisions another writer recorded while the edit was waiting.
+
+- Searching for an alphanumeric reference such as `RV-314` now previews its
+  complete spelling when it occurs in the note. A nearby variant such as
+  `RV-314-B` could previously supply the preview for the requested item.
+
+### Changed
+
+- Search counts matching words once per field and computes document frequencies
+  in a single pass over the vault. This speeds up multiword queries, including
+  complete questions, while preserving scores, result order and previews.
+- Searching a subtree or node kind skips scoring ineligible notes. Returned
+  scores still use document frequencies from the whole vault.
+
 ## 0.17.3 - 2026-11-26
 
 ### Fixed

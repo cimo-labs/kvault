@@ -117,6 +117,10 @@ def update_summaries(
     record_op(kb_root, "update-summaries", result, started)
     if ctx.obj.get("as_json"):
         output_json(result)
+        if not result.get("success") and any(
+            isinstance(item, dict) and "expected_sha256" in item for item in updates
+        ):
+            ctx.exit(1)
     else:
         if result.get("success"):
             click.echo(
@@ -125,9 +129,8 @@ def update_summaries(
             render_notes(result, get_tier(ctx))
         else:
             failures = "; ".join(f"{e['path']}: {e['error']}" for e in result.get("errors", []))
-            raise click.ClickException(
-                f"Update failed: {failures}" if failures else "Update failed"
-            )
+            detail = failures or result.get("error")
+            raise click.ClickException(f"Update failed: {detail}" if detail else "Update failed")
         if result.get("errors"):
             for err in result["errors"]:
                 click.echo(f"  Error: {err['path']}: {err['error']}", err=True)

@@ -35,6 +35,8 @@ sessions — contacts, projects, meeting notes, research — in a structured, na
 kvault needs no API keys, no hosted service, no database: any agent that can run shell
 commands can use it.
 
+A Git-backed vault can report new and corrected captures since a previous review. [Review committed changes](https://github.com/cimo-labs/kvault/blob/main/docs/reviewing-changes.md)
+
 ## How it works
 
 - **A node is a directory** containing a single `_summary.md` — YAML frontmatter plus
@@ -122,6 +124,17 @@ Each `old_str` must match the body exactly once and patches apply in order; a mi
 summary unwritten (the batch reports it in `errors` and continues). `kvault write <path>
 --patches` edits one node the same way. `update-summaries`
 rewrites only summaries that exist, and an item's `meta` merges onto the frontmatter.
+
+To edit a large note, `kvault source <path> --max-bytes 16000` returns a page of its
+stored Markdown, including frontmatter, and the SHA-256 of the complete file.
+Continue with `--offset` set to `next_offset` and `--expected-sha256` set to that
+digest. Pass the same digest to `kvault write <path> --patches --expected-sha256
+<digest> --compact` to check the revision while holding the vault write lock.
+For ancestor edits, put `expected_sha256` on each update item. The batch checks all
+supplied revisions before writing. A stale revision calls for a fresh read. Other
+per-item errors still appear in the ordinary batch receipt. The stock MCP equivalents
+are `kvault_read_node(source=true)`, `kvault_write_node` and `kvault_update_summaries`.
+Patch anchors use the parsed Markdown body, with line endings normalized to LF.
 
 In human mode the same write narrates its decisions under the receipt:
 

@@ -115,6 +115,9 @@ def event_checkpoint_cmd(ctx: click.Context, kb_root: Optional[Path], as_json: b
     multiple=True,
     help="Require this literal word or phrase in new evidence (repeatable)",
 )
+@click.option(
+    "--together", is_flag=True, help="Match only when all phrases fit in a single passage"
+)
 @click.option("--passage-chars", type=click.IntRange(80, 2400), default=360, show_default=True)
 @click.option("--max-bytes", type=click.IntRange(1024, 128000), default=4000, show_default=True)
 @click.option("--limit", type=click.IntRange(1, 50), default=10, show_default=True)
@@ -127,6 +130,7 @@ def event_changes_cmd(
     through_commit: Optional[str],
     expected_match_sha256: Optional[str],
     match: Tuple[str, ...],
+    together: bool,
     passage_chars: int,
     max_bytes: int,
     limit: int,
@@ -144,6 +148,7 @@ def event_changes_cmd(
         through_commit=through_commit,
         expected_match_sha256=expected_match_sha256,
         match=list(match),
+        together=together,
         passage_chars=passage_chars,
         max_bytes=max_bytes,
         limit=limit,
@@ -162,8 +167,13 @@ def event_changes_cmd(
         for row in result["changes"]:
             click.echo(f"  {row['change']:7}  {row['event_id']}")
             if row.get("passage"):
-                click.echo(f"    {row['passage']}")
-            elif row.get("passage_omitted"):
+                left = "… " if row["start"] else ""
+                right = " …" if row["end"] < row["body_chars"] else ""
+                click.echo(f"    {left}{row['passage']}{right}")
+            if row.get("match_outside_passage"):
+                omitted = ", ".join(str(i + 1) for i in row["match_outside_passage"])
+                click.echo(f"    Query phrases outside this passage: {omitted}")
+            if row.get("passage_omitted"):
                 click.echo(f"    Passage omitted ({row['passage_omitted']})")
         if result["next_offset"] is not None:
             flags = f"--through-commit {result['through_commit']} --offset {result['next_offset']}"

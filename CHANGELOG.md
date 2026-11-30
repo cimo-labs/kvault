@@ -8,7 +8,8 @@ All notable changes to `knowledgevault` are documented in this file.
 
 - `events checkpoint` and `events changes` let a reviewer follow newly committed
   captures, including late imports, corrections and removals. An optional literal
-  match returns a bounded, attributable passage for an open question. The same
+  match returns a bounded, attributable passage for an open question. Use
+  `--together` to keep a reference and its requested field visible in one passage. The same
   operations are available through `kvault_events`. [Review guide](docs/reviewing-changes.md)
 
 ### Fixed

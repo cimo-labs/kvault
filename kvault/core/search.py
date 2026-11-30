@@ -18,9 +18,9 @@ from kvault.core import notes as nt
 from kvault.core import structure as st
 from kvault.core.conventions import is_background_child
 from kvault.core.frontmatter import parse_frontmatter
+from kvault.core.literal_reference import reference_pattern
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
-_REFERENCE_WORD = re.compile(r"[a-z0-9]+(?:[-_/][a-z0-9]+)*", re.I | re.ASCII)
 _H_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*$", re.MULTILINE)
 _SNIPPET_MAX_CHARS = 440
 #: Snippet length in compact results: one line, enough to recognise the hit.
@@ -177,7 +177,7 @@ def search_nodes(
     query_tokens = _tokens(query)
     if not query_tokens:
         return {"query": query, "count": 0, "total_matched": 0, "results": []}
-    reference = _reference_pattern(query)
+    reference = reference_pattern(query)
 
     wanted_kinds = {k.strip().lower() for k in kinds or () if k and k.strip()}
     prefix = _normalize_prefix(path_prefix)
@@ -657,23 +657,6 @@ def _idf(documents: Sequence[SearchDocument], query_tokens: Sequence[str]) -> Di
         )
         frequencies.update(wanted.intersection(_tokens(corpus)))
     return {token: math.log((n + 1) / (frequencies[token] + 1)) + 1.0 for token in wanted}
-
-
-def _reference_pattern(query: str) -> Optional[Pattern[str]]:
-    """Recognize a lookup consisting solely of one reference such as RV-314."""
-    if not (
-        _REFERENCE_WORD.fullmatch(query)
-        and any(char.isalpha() for char in query)
-        and any(char.isdigit() for char in query)
-    ):
-        return None
-    # Slash-separated codes can each name an item. A suffix or decimal
-    # belongs to its neighbor: RV-314-B is not RV-314, and 0.48mm is not 48mm.
-    start = r"(?<![a-z0-9.+-])" if query[0].isdigit() else r"(?<![a-z0-9])"
-    return re.compile(
-        start + r"(?<![a-z0-9][-_.])" + re.escape(query) + r"(?![a-z0-9]|[-_.][a-z0-9])",
-        re.I | re.ASCII,
-    )
 
 
 def _snippet(

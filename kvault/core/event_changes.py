@@ -9,7 +9,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from kvault.core._changed_passages import PassageReadError, changed_matches, phrase_patterns
+from kvault.core._changed_passages import PassageReadError, iter_changed_matches, phrase_patterns
 from kvault.core.validation import ErrorCode, error_response
 
 _COMMIT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
@@ -66,7 +66,9 @@ def event_checkpoint(root: Path) -> Dict[str, Any]:
         return error_response(ErrorCode.WORKFLOW_ERROR, str(exc))
 
 
-def _archive(root: Path, commit: str) -> Tuple[Dict[str, str], Dict[str, int], Set[str]]:
+def _archive(
+    root: Path, commit: str
+) -> Tuple[Dict[str, str], Dict[str, int], Set[str], Dict[str, Path]]:
     # ls-tree paths and its pathspec are relative to root even when the vault is
     # nested inside a larger repository. Never follow paths into the filesystem.
     prefix = b".kvault/events/"
@@ -75,6 +77,7 @@ def _archive(root: Path, commit: str) -> Tuple[Dict[str, str], Dict[str, int], S
         raise _HistoryError("The committed .kvault path is not a directory.")
     data = _git(root, "ls-tree", "-r", "-z", commit, "--", ".kvault/events").stdout
     records: Dict[str, str] = {}
+    locations: Dict[str, Path] = {}
     skipped: Counter = Counter()
     duplicates = set()
     for entry in data.split(b"\0"):
@@ -91,6 +94,10 @@ def _archive(root: Path, commit: str) -> Tuple[Dict[str, str], Dict[str, int], S
             continue
         if len(parts) != 2 or not _MONTH.fullmatch(os.fsdecode(parts[0])):
             skipped["unexpected_path"] += 1
+            # The ordinary event reader also searches non-calendar folders one
+            # level below events. A second name there makes a citation ambiguous.
+            if len(parts) == 2:
+                duplicates.add(os.fsdecode(parts[1][:-3]))
             continue
         try:
             ident = parts[1][:-3].decode("utf-8")
@@ -103,14 +110,22 @@ def _archive(root: Path, commit: str) -> Tuple[Dict[str, str], Dict[str, int], S
             duplicates.add(ident)
         # Flag ambiguous identities even if one copy is an inaccessible entry.
         records[ident] = oid.decode("ascii")
+        locations[ident] = Path(os.fsdecode(path))
         if kind != b"blob" or mode not in (b"100644", b"100755"):
             skipped["nonregular_entry"] += 1
             duplicates.add(ident)
-    return records, dict(sorted(skipped.items())), duplicates
+    return records, dict(sorted(skipped.items())), duplicates, locations
 
 
 def _dirty_ids(root: Path) -> Set[str]:
     # Git determines working-tree status. All returned text is read from Git blobs.
+    archive = root / ".kvault" / "events"
+    if archive.parent.is_symlink() or archive.is_symlink():
+        raise _HistoryError("Linked capture archives cannot be used to reopen a passage.")
+    if archive.is_dir():
+        with os.scandir(archive) as months:
+            if any(entry.is_symlink() for entry in months):
+                raise _HistoryError("Linked archive entries prevent unambiguous event lookup.")
     tracked = _git(
         root,
         "diff",
@@ -189,6 +204,7 @@ def event_changes(
     offset: int = 0,
     match: Optional[List[str]] = None,
     passage_chars: int = 360,
+    together: bool = False,
     max_bytes: int = 4000,
     expected_match_sha256: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -201,6 +217,8 @@ def event_changes(
         patterns = phrase_patterns([] if match is None else match)
     except ValueError as exc:
         return error_response(ErrorCode.VALIDATION_ERROR, str(exc))
+    if type(together) is not bool or (together and not patterns):
+        return error_response(ErrorCode.VALIDATION_ERROR, "together requires a match query")
     if expected_match_sha256 is not None and (
         not patterns
         or not isinstance(expected_match_sha256, str)
@@ -243,6 +261,10 @@ def event_changes(
         root = Path(root).resolve(strict=True)
         head = _head(root)
         end = through_commit or head
+        if len(after_commit) != len(head) or len(end) != len(head):
+            return error_response(
+                ErrorCode.VALIDATION_ERROR, "Use complete commit IDs for this Git repository"
+            )
         # A digest can also name a tag/tree/blob. Accept literal commits only
         # and restrict both endpoints to history reachable from this checkout.
         for revision in {after_commit, end}:
@@ -251,10 +273,10 @@ def event_changes(
         if end != head:
             _ancestor(root, end, head)
         _ancestor(root, after_commit, end)
-        before, before_skips, bad_before = _archive(root, after_commit)
-        after, after_skips, bad_after = (
-            _archive(root, end) if after_commit != end else (before, before_skips, bad_before)
-        )
+        first_snapshot = _archive(root, after_commit)
+        end_snapshot = first_snapshot if after_commit == end else _archive(root, end)
+        before, before_skips, bad_before, _ = first_snapshot
+        after, after_skips, bad_after, _ = end_snapshot
     except _HistoryError as exc:
         return error_response(ErrorCode.WORKFLOW_ERROR, str(exc))
     except OSError:
@@ -281,21 +303,36 @@ def event_changes(
     }
     if patterns:
         try:
-            current, current_skips, bad_current = (
-                _archive(root, head) if head != end else (after, after_skips, bad_after)
+            current, current_skips, bad_current, locations = (
+                _archive(root, head) if head != end else end_snapshot
             )
             dirty = _dirty_ids(root)
-            hits, excluded = changed_matches(
+            excluded: Counter = Counter()
+            page = []
+            total = 0
+            # The digest binds the ordered eligible sources; retain at most the
+            # requested page of passages even when reviewing a large backfill.
+            seed = [after_commit, end, match, passage_chars, together]
+            fingerprint = hashlib.sha256(json.dumps(seed, separators=(",", ":")).encode())
+            for row in iter_changed_matches(
                 root,
                 _git_env(),
                 before,
                 after,
                 current,
+                locations,
                 dirty | bad_current,
                 changed,
                 patterns,
                 passage_chars,
-            )
+                together,
+                excluded,
+            ):
+                identity = [row["event_id"], row["after_blob"], row.get("current_state")]
+                fingerprint.update(b"\n" + json.dumps(identity, separators=(",", ":")).encode())
+                if offset <= total < offset + limit:
+                    page.append(row)
+                total += 1
             if (
                 dirty != _dirty_ids(root)
                 or head != _git(root, "rev-parse", "HEAD").stdout.decode().strip()
@@ -303,15 +340,11 @@ def event_changes(
                 raise _HistoryError("The checkout changed during review. Repeat the request.")
         except (_HistoryError, PassageReadError, OSError) as exc:
             return error_response(ErrorCode.WORKFLOW_ERROR, str(exc))
-        out.update(total_matches=len(hits), matched_source_exclusions=excluded)
-        identity = [
-            after_commit,
-            end,
-            match,
-            passage_chars,
-            [(r["event_id"], r["after_blob"], r.get("current_state")) for r in hits],
-        ]
-        digest = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+        if current_skips or bad_current:
+            out["skipped"]["current"] = current_skips
+            out["skipped"]["unavailable_current_ids"] = len(bad_current)
+        out.update(total_matches=total, matched_source_exclusions=dict(sorted(excluded.items())))
+        digest = fingerprint.hexdigest()
         if expected_match_sha256 is not None and expected_match_sha256 != digest:
             return error_response(
                 ErrorCode.WORKFLOW_ERROR,
@@ -321,11 +354,12 @@ def event_changes(
         if (
             excluded.get("unreadable")
             or excluded.get("changed_since_snapshot")
+            or excluded.get("working_copy_mismatch")
             or current_skips
             or bad_current
         ):
             out["complete"] = False
-        return _page(out, hits[offset : offset + limit], len(hits), offset, max_bytes)
+        return _page(out, page, total, offset, max_bytes)
     selected = []
     for ident in changed[offset : offset + limit]:
         old, new = before.get(ident), after.get(ident)

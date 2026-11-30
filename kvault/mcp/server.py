@@ -47,7 +47,7 @@ EventAction = Literal["list", "show", "resolve", "retract", "changes", "checkpoi
 #: "promoted" is not offered: promotion is a node write (kvault_write_node
 #: event_ids), which stamps provenance; resolving as promoted by hand did not.
 EventOutcome = Literal["journal_only", "duplicate", "no_op", "rejected"]
-EventStatus = Literal["pending", "resolved", "retracted"]
+EventStatus = Literal["default", "pending", "resolved", "retracted"]
 BatchParentsMode = Literal["none", "gist"]
 
 
@@ -1221,7 +1221,7 @@ def create_server(kb_root: Path | str, legacy_tools: Optional[bool] = None) -> A
     def kvault_events(
         action: EventAction = "list",
         event_id: Optional[str] = None,
-        status: Optional[EventStatus] = "pending",
+        status: Optional[EventStatus] = "default",
         limit: int = 10,
         since: Optional[str] = None,
         outcome: Optional[EventOutcome] = None,
@@ -1233,13 +1233,14 @@ def create_server(kb_root: Path | str, legacy_tools: Optional[bool] = None) -> A
         through_commit: Optional[str] = None,
         offset: int = 0,
         match: Optional[List[str]] = None,
+        together: bool = False,
         passage_chars: int = 360,
         max_bytes: int = 4000,
         expected_match_sha256: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Read or update captured events.
 
-        - list: newest first, `status` pending (default), resolved, retracted
+        - list: newest first, `status` default selects pending; use resolved, retracted
           or null for all; `limit` (0 = all; check total_matched); `since`
           YYYY-MM-DD.
         - show: one event with its full body (`event_id`).
@@ -1250,7 +1251,9 @@ def create_server(kb_root: Path | str, legacy_tools: Optional[bool] = None) -> A
           commit can admit earlier correspondence. Supply `match` with up to eight
           literal phrases to read a bounded passage of new evidence. A matched
           continuation needs the preceding match_sha256 as expected_match_sha256.
-          Every phrase must match. Updates to filing metadata alone are skipped.
+          Use together=true to require every phrase inside the same bounded passage.
+          Otherwise match_outside_passage gives the zero-based positions of phrases
+          found elsewhere. Updates to filing metadata alone are skipped.
         - resolve: close an event that needs no node write, with `outcome`
           (journal_only, duplicate, no_op, rejected) and a factual `note`.
           Promote into a node with kvault_write_node(event_ids=[...]) instead.
@@ -1267,6 +1270,7 @@ def create_server(kb_root: Path | str, legacy_tools: Optional[bool] = None) -> A
             or through_commit is not None
             or offset
             or match is not None
+            or together
             or passage_chars != 360
             or expected_match_sha256 is not None
             or max_bytes != 4000
@@ -1274,8 +1278,21 @@ def create_server(kb_root: Path | str, legacy_tools: Optional[bool] = None) -> A
             return error_response(
                 ErrorCode.VALIDATION_ERROR, "Commit and passage options apply only to changes"
             )
+        if action in ("changes", "checkpoint") and (
+            status != "default"
+            or any(
+                value is not None
+                for value in (event_id, since, outcome, note, reason, superseded_by)
+            )
+            or (action == "checkpoint" and limit != 10)
+        ):
+            return error_response(
+                ErrorCode.VALIDATION_ERROR, "Event list and write options do not apply to this read"
+            )
         if action == "list":
-            return ev.list_events(root, status=status or None, limit=limit, since=since)
+            return ev.list_events(
+                root, status="pending" if status == "default" else status, limit=limit, since=since
+            )
         if action == "checkpoint":
             from kvault.core.event_changes import event_checkpoint
 
@@ -1290,6 +1307,7 @@ def create_server(kb_root: Path | str, legacy_tools: Optional[bool] = None) -> A
                 limit=limit,
                 offset=offset,
                 match=match,
+                together=together,
                 passage_chars=passage_chars,
                 max_bytes=max_bytes,
                 expected_match_sha256=expected_match_sha256,

@@ -468,3 +468,220 @@ def test_historical_passage_withholds_modified_source_identity(history):
         "change-text",
         "long-label",
     }
+
+
+def test_literal_fields_together_require_visible_support_and_validate_continuation(history):
+    repo, root, _, old = history
+    source(root, "near", "Order 71042 has not shipped. The buyer asked for a date.")
+    source(
+        root,
+        "far",
+        "Order 71042 is under review.\n\n" + "Separate passage. " * 30 + "Order 95307 shipped.",
+    )
+    source(root, "suffix", "71042-A shipped, and 171042 shipped.")
+    source(
+        root,
+        "long",
+        "Order 71042 first appears here. " + "Items shipped. " * 43 + "Today's 71042 lot shipped.",
+    )
+    end = commit(repo, "new status evidence")
+    opts = dict(match=["71042", "shipped"], passage_chars=100, max_bytes=12000)
+    page = event_changes(root, old, **opts)
+    rows = {r["event_id"]: r for r in page["changes"]}
+    assert set(rows) == {"far", "near", "long"}
+    assert rows["far"]["match_outside_passage"] == [0]
+    assert all(t in rows["long"]["passage"] for t in ["71042", "shipped"])
+    strict = event_changes(root, old, together=True, **opts)
+    assert {r["event_id"] for r in strict["changes"]} == {"near", "long"}
+    assert strict["matched_source_exclusions"] == {"outside_passage": 1} and strict["complete"]
+    assert "not shipped" in next(r["passage"] for r in strict["changes"] if r["event_id"] == "near")
+    assert strict["match_sha256"] != page["match_sha256"]
+    guarded = event_changes(
+        root,
+        old,
+        through_commit=end,
+        offset=1,
+        together=True,
+        expected_match_sha256=page["match_sha256"],
+        **opts,
+    )
+    assert guarded["error_code"] == "workflow_error"
+    assert event_changes(root, old, together=True)["error_code"] == "validation_error"
+    args = [
+        "--kb-root",
+        str(root),
+        "--json",
+        "events",
+        "changes",
+        "--after-commit",
+        old,
+        "--match",
+        "71042",
+        "--match",
+        "shipped",
+        "--together",
+        "--passage-chars",
+        "100",
+        "--max-bytes",
+        "12000",
+    ]
+    out = CliRunner().invoke(cli, args)
+    assert out.exit_code == 0 and json.loads(out.output) == strict
+    pytest.importorskip("mcp")
+    from kvault.mcp.server import create_server
+
+    reply = asyncio.run(
+        create_server(root).call_tool(
+            "kvault_events", {"action": "changes", "after_commit": old, "together": True, **opts}
+        )
+    )
+    assert json.loads(getattr(reply, "content", reply)[0].text) == strict
+
+
+def test_reference_matching_retains_sign_decimal_and_identifier_suffix(history):
+    repo, root, _, old = history
+    source(root, "nominal", "Expected 48mm, Q-71/Q-72; quantity 310.")
+    source(root, "decimal", "Expected 0.48mm and a quantity of 310.7.")
+    source(root, "sign", "Adjustment was -48mm, quantity -310.")
+    source(root, "suffix-ed", "Different Q-71.X and Q-71_B. Quantity 2310.")
+    commit(repo, "similar identifiers and quantities")
+    for term in ("48mm", "310", "Q-71", "Q-72"):
+        page = event_changes(root, old, match=[term])
+        assert [r["event_id"] for r in page["changes"]] == ["nominal"]
+    for term, ident in (("0.48mm", "decimal"), ("-48mm", "sign"), ("Q-71.X", "suffix-ed")):
+        assert [r["event_id"] for r in event_changes(root, old, match=[term])["changes"]] == [ident]
+
+
+def test_selected_passage_contains_all_terms_whenever_a_contiguous_window_can_fit():
+    import random
+    from kvault.core._changed_passages import _passage, phrase_patterns
+
+    rng = random.Random(9384)
+    patterns = phrase_patterns(["Q-7", "a b", "check"])
+    for _ in range(150):
+        text = " ".join(
+            rng.choice(("info", "Q-7", "check", "a b", "a\nb", "other text")) for _ in range(21)
+        )
+        width = rng.randrange(8, 52)
+        spans = [[m.span() for m in p.finditer(text)] for p in patterns]
+        window = _passage(text, patterns, width)
+        if not all(spans):
+            assert window is None
+            continue
+        assert window is not None
+        left, right, missing = window
+        assert right - left <= width
+        for i, hits in enumerate(spans):
+            visible = any(left <= a and b <= right for a, b in hits)
+            assert visible == (i not in missing)
+        every_phrase_fits = any(
+            all(any(edge <= a and b <= edge + width for a, b in hits) for hits in spans)
+            for edge in range(len(text))
+        )
+        assert every_phrase_fits == (not missing)
+
+
+def test_nearby_two_orders_are_returned_as_the_original_comparison(history):
+    repo, root, _, old = history
+    comparison = "Order 71042 is waiting. Only order 95307 shipped."
+    source(root, "comparison", comparison)
+    commit(repo, "separate order fulfillment")
+    result = event_changes(root, old, match=["71042", "shipped"], together=True)
+    assert result["total_matches"] == 1 and result["changes"][0]["passage"] == comparison
+
+
+def test_literal_ranges_retain_compound_status_and_full_phrase_reference(history):
+    repo, root, _, old = history
+    source(root, "wrong", "Order Q-71-B shipped. Matched 1,310 items and 310,000 units.")
+    source(root, "real", "Order Q-71,Q-72 is local. Waiting on 310; initial status only.")
+    source(root, "qualifier", "Q-71 " + ("a " * 32) + "approved-pending-review")
+    source(root, "prefix", "not-approved " + ("a " * 33) + " Q-71")
+    source(root, "codes", "Available item numbers 12-A1,15-A2. Length 1,310mm.")
+    commit(repo, "a distinct part, quantities and qualified status tokens")
+    assert not event_changes(root, old, match=["Order Q-71", "shipped"], together=True)["changes"]
+    for term in ("order Q-72",):
+        assert not event_changes(root, old, match=[term])["changes"]
+    for term in ("310", "Q-72"):
+        assert [r["event_id"] for r in event_changes(root, old, match=[term])["changes"]] == [
+            "real"
+        ]
+    for term in ("12-A1", "15-A2"):
+        assert [r["event_id"] for r in event_changes(root, old, match=[term])["changes"]] == [
+            "codes"
+        ]
+    assert not event_changes(root, old, match=["310mm"])["changes"]
+    for row in event_changes(root, old, match=["Q-71", "approved"], passage_chars=80)["changes"]:
+        if "approved" in row["passage"]:
+            assert "approved-pending-review" in row["passage"] or "not-approved" in row["passage"]
+
+
+def test_unexpected_event_folder_cannot_shadow_ordinary_reopen(history):
+    repo, root, _, old = history
+    source(root, "reuse", "Case X-71. Final scope.")
+    source(root, "reuse", "Earlier unrelated note.", "2000-archive")
+    commit(repo, "same leaf in a legacy archive layout")
+    out = event_changes(root, old, match=["X-71"])
+    assert not out["complete"] and not out["changes"] and out["skipped"]["unavailable_ids"] >= 1
+
+
+def test_worktree_content_conversion_cannot_issue_an_unreopenable_quote(history):
+    repo, root, _, old = history
+    (repo / ".gitattributes").write_text("*.md ident\n")
+    path = source(root, "ident", "Version $Id$ cites part Q-71.")
+    commit(repo, "stock Git ident expansion")
+    path.unlink()
+    git(repo, "checkout", "--", str(path))
+    assert "$Id:" in path.read_text()
+    out = event_changes(root, old, match=["Q-71"])
+    assert not out["complete"] and out["changes"] == []
+    assert out["matched_source_exclusions"]["working_copy_mismatch"] == 1
+
+
+def test_changes_rejects_list_filters_and_maintains_pending_default(history):
+    pytest.importorskip("mcp")
+    from kvault.mcp.server import create_server
+
+    _, root, old, _ = history
+    server = create_server(root)
+
+    def call(**args):
+        reply = asyncio.run(server.call_tool("kvault_events", args))
+        return json.loads(getattr(reply, "content", reply)[0].text)
+
+    for extra in (
+        dict(status="pending"),
+        dict(status="resolved"),
+        dict(status=None),
+        dict(event_id="new"),
+        dict(since="2026-11-01"),
+        dict(outcome="journal_only"),
+    ):
+        assert call(action="changes", after_commit=old, **extra)["error_code"] == "validation_error"
+    assert call(action="checkpoint", limit=22)["error_code"] == "validation_error"
+    assert call(action="list") == call(action="list", status="pending")
+    assert call(action="list", status=None)["success"]
+
+
+def test_unavailable_current_entries_explain_incomplete_review(history):
+    repo, root, old, end = history
+    source(root, "odd", "Unrelated older capture in a legacy folder.", "archive")
+    commit(repo, "new folder after requested range")
+    res = event_changes(root, old, through_commit=end, match=["Revised"])
+    assert not res["complete"] and res["skipped"]["current"] == {"unexpected_path": 1}
+    assert res["skipped"]["unavailable_current_ids"]
+
+
+def test_sha256_repository_rejects_abbreviated_endpoint(tmp_path):
+    result = subprocess.run(
+        ["git", "init", "--object-format=sha256", "-q", str(tmp_path)], capture_output=True
+    )
+    if result.returncode:
+        pytest.skip("local Git does not support SHA-256 repositories")
+    root = tmp_path
+    source(root, "one", "Before.")
+    first = commit(root, "before")
+    source(root, "two", "New.")
+    end = commit(root, "after")
+    assert len(end) == 64 and event_changes(root, first, through_commit=end)["total_changes"] == 1
+    assert event_changes(root, first[:40], through_commit=end)["error_code"] == "validation_error"
+    assert event_changes(root, first, through_commit=end[:40])["error_code"] == "validation_error"

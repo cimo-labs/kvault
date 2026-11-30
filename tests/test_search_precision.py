@@ -157,7 +157,7 @@ def test_snippet_omits_an_overlong_word_instead_of_making_a_new_label(tmp_path):
         assert hit["snippet"] == "..."[:budget]
 
 
-@pytest.mark.parametrize("neighbor", ["RV-314-B", "old/RV-314", "RV-314_5", "RV314-X"])
+@pytest.mark.parametrize("neighbor", ["RV-314-B", "old_RV-314", "RV-314_5", "RV314-X"])
 def test_direct_reference_preview_distinguishes_a_neighbor(tmp_path, neighbor):
     kb = _kb(tmp_path)
     reference = "RV314" if neighbor.startswith("RV314") else "RV-314"
@@ -178,6 +178,32 @@ def test_reference_preview_keeps_the_normalized_match_when_literal_is_absent(tmp
     _node(kb, "reviews", "# Review\n\n" + "Earlier notes. " * 32 + "RV / 314 awaits inspection.")
     hit = ops.search_nodes(kb, "RV-314", compact=True)["results"][0]
     assert "RV / 314 awaits inspection." in hit["snippet"]
+
+
+def test_direct_reference_retains_the_first_slash_separated_item(tmp_path):
+    kb = _kb(tmp_path)
+    _node(
+        kb,
+        "reviews",
+        "PO20/PO30 both received on Tuesday."
+        + " Older purchasing records." * 12
+        + " PO20 was requested last month.",
+    )
+    hit = ops.search_nodes(kb, "PO20", compact=True)["results"][0]
+    assert "PO20/PO30 both received" in hit["snippet"]
+
+
+def test_direct_dimension_does_not_select_a_fraction_as_an_exact_dimension(tmp_path):
+    kb = _kb(tmp_path)
+    _node(
+        kb,
+        "reviews",
+        "The shim was 0.48mm thick."
+        + " Older measurement records." * 12
+        + " A 48mm fixture is required.",
+    )
+    hit = ops.search_nodes(kb, "48mm", compact=True)["results"][0]
+    assert "48mm fixture is required" in hit["snippet"]
 
 
 def test_reference_in_a_longer_question_keeps_the_query_preview(tmp_path):

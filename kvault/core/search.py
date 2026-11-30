@@ -667,10 +667,10 @@ def _reference_pattern(query: str) -> Optional[Pattern[str]]:
         and any(char.isdigit() for char in query)
     ):
         return None
-    # A slash, hyphen or underscore joins a reference when it connects two
-    # alphanumerics. "RV-314-B" and "old/RV-314" are separate references.
+    # Slash-separated codes can each name an item. A suffix or decimal
+    # belongs to its neighbor: RV-314-B is not RV-314, and 0.48mm is not 48mm.
     return re.compile(
-        r"(?<![a-z0-9])(?<![a-z0-9][-_/])" + re.escape(query) + r"(?![a-z0-9]|[-_/][a-z0-9])",
+        r"(?<![a-z0-9])(?<![a-z0-9][-_.])" + re.escape(query) + r"(?![a-z0-9]|[-_.][a-z0-9])",
         re.I | re.ASCII,
     )
 

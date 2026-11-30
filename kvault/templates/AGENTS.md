@@ -130,6 +130,16 @@ Each `old_str` must match the body exactly once and patches apply in order; a mi
 summary unwritten (reported in `errors`; the rest of the batch still writes). `kvault write
 <path> --patches` does the same for one node.
 
+For a long node, `kvault source <path> --json` returns the original Markdown in pages. Continue
+with `--offset` set to the returned `next_offset` and `--expected-sha256` set to the first
+page's `sha256`. Stop when `next_offset` is null. To apply an edit to that revision, pass
+the same digest to `kvault write <path> --patches --expected-sha256 <digest>`.
+A stale digest means the node changed. Read the new revision before revising the edit.
+
+Add `--compact` to a write when the ancestor chain is too large for one response. Open each
+returned `ancestor_paths` entry that needs a rollup, including `.` for the root. Pass
+each ancestor's own source digest as its `expected_sha256` in `update-summaries`.
+
 ### Reading the output — notes
 
 Every result carries `did` (one line of what happened) and `notes` — the decisions kvault made

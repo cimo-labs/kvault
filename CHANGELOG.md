@@ -6,6 +6,11 @@ All notable changes to `knowledgevault` are documented in this file.
 
 ### Added
 
+- `source` returns exact Markdown in size-bounded pages with a revision digest.
+  `write --expected-sha256` and guarded `update-summaries` items use that digest
+  to decline stale edits. `write --compact` retains ancestor paths and the
+  outcome of the write. `capabilities` lists the optional CLI features.
+
 - `events checkpoint` and `events changes` let a reviewer follow newly committed
   captures, including late imports, corrections and removals. An optional literal
   match returns a bounded, attributable passage for an open question. Use
@@ -13,6 +18,9 @@ All notable changes to `knowledgevault` are documented in this file.
   operations are available through `kvault_events`. [Review guide](docs/reviewing-changes.md)
 
 ### Fixed
+
+- Concurrent threads now take turns at the vault write lock. A writer can
+  reacquire its own lock while applying a revision-checked edit.
 
 - Searching for an alphanumeric reference such as `RV-314` now previews its
   complete spelling when it occurs in the note. A nearby variant such as

@@ -14,6 +14,7 @@ from kvault.cli.plan import plan
 from kvault.cli.doctor import doctor
 from kvault.cli.entity import (
     read_entity,
+    read_source,
     write_entity,
     list_entities,
     delete_entity,
@@ -89,6 +90,7 @@ cli.add_command(check_kb)
 cli.add_command(plan)
 cli.add_command(doctor)
 cli.add_command(read_entity)
+cli.add_command(read_source)
 cli.add_command(write_entity)
 cli.add_command(list_entities, "list")
 cli.add_command(search_nodes)
@@ -103,6 +105,29 @@ cli.add_command(write_journal)
 cli.add_command(validate_kb, "validate")
 cli.add_command(capture)
 cli.add_command(events_group)
+
+
+@cli.command("capabilities")
+@common_options
+@click.pass_context
+def capabilities(ctx: click.Context, kb_root: Optional[Path], as_json: bool) -> None:
+    """List optional CLI features. Works outside a vault without reading its files."""
+    apply_common_options(ctx, kb_root=kb_root, as_json=as_json)
+    features = (
+        "events.checkpoint",
+        "events.changes",
+        "events.changes.together",
+        "read.source",
+        "write.compact",
+        "write.expected_sha256",
+        "write.patches",
+        "update-summaries.expected_sha256",
+        "update-summaries.patches",
+    )
+    if ctx.obj.get("as_json"):
+        output_json({"version": __version__, "features": features})
+    else:
+        click.echo("\n".join(features))
 
 
 @cli.command("init")

@@ -16,11 +16,12 @@ from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import click
 import pydantic_core
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, StrictInt
 
 from kvault.core import events as ev
 from kvault.core import notes as nt
 from kvault.core import operations as ops
+from kvault.core.json_pages import DEFAULT_BYTES
 from kvault.core.check import (
     DEFAULT_MAX_CHILDREN,
     DEFAULT_MAX_FINDINGS,
@@ -70,6 +71,7 @@ class SummaryUpdate(BaseModel):
     content: Optional[str] = None
     patches: Optional[List[Patch]] = None
     meta: Optional[Dict[str, Any]] = None
+    expected_sha256: Optional[str] = None
 
 
 _NOT_UTF8 = "could not be read (not UTF-8, or no permission); check its _summary.md"
@@ -462,7 +464,27 @@ LEGACY_TOOLS = (
 KVAULT_MCP_LEGACY_TOOLS_ENV = "KVAULT_MCP_LEGACY_TOOLS"
 
 
-def _forbid_unknown_arguments(server: Any) -> None:
+def _preserve_literal_arguments(metadata: Any) -> None:
+    """Let the SDK decode structured arguments while preserving literal and strict scalars."""
+    original = metadata.pre_parse_json
+    literal_fields = {
+        name
+        for name, field in metadata.arg_model.model_fields.items()
+        if field.annotation in (str, Optional[str], StrictInt, Optional[StrictInt])
+    }
+
+    def parse(data: Dict[str, Any]) -> Dict[str, Any]:
+        # Some supported FastMCP releases parse even a literal "null" or
+        # a decimal identifier as JSON before Pydantic sees the argument.
+        literal = {k: v for k, v in data.items() if k in literal_fields and isinstance(v, str)}
+        structured = {k: v for k, v in data.items() if k not in literal}
+        return {**original(structured), **literal}
+
+    # This metadata belongs to one registered tool in this server instance.
+    object.__setattr__(metadata, "pre_parse_json", parse)
+
+
+def _configure_tool_arguments(server: Any) -> None:
     """Reject argument names a tool does not have (0.17).
 
     FastMCP drops unknown keys, so `budget=2000` on kvault_read_nodes ran at
@@ -477,6 +499,7 @@ def _forbid_unknown_arguments(server: Any) -> None:
         if model is None:
             continue
         try:
+            _preserve_literal_arguments(tool.fn_metadata)
             model.model_config["extra"] = "forbid"
             model.model_rebuild(force=True)
             tool.parameters = _inline_refs(model.model_json_schema(by_alias=True))
@@ -667,14 +690,34 @@ def create_server(kb_root: Path | str, legacy_tools: Optional[bool] = None) -> A
         path: str,
         parents: ParentsMode = "none",
         kg_root: Optional[str] = None,
+        source: bool = False,
+        offset: Optional[StrictInt] = None,
+        max_bytes: Optional[StrictInt] = None,
+        expected_sha256: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Read a node. parents='gist' adds every ancestor as {path, title, gist} (a few
         hundred bytes); 'immediate'|'all' add full parent documents (can be tens of KB).
-        To read several nodes use kvault_read_nodes."""
+        To read several nodes use kvault_read_nodes. Set source=true to page through
+        exact stored Markdown. Continue at next_offset using the returned sha256."""
         root, err = _tool_root(bound_root, kg_root)
         if err:
             return err
         assert root is not None
+        if source:
+            if parents != "none":
+                return error_response(ErrorCode.VALIDATION_ERROR, "source reads a single node")
+            return ops.read_source_page(
+                root,
+                path,
+                offset=0 if offset is None else offset,
+                max_bytes=DEFAULT_BYTES if max_bytes is None else max_bytes,
+                expected_sha256=expected_sha256,
+            )
+        if offset is not None or max_bytes is not None or expected_sha256 is not None:
+            return error_response(
+                ErrorCode.VALIDATION_ERROR,
+                "offset, max_bytes and expected_sha256 require source=true",
+            )
         if parents not in ops.PARENTS_MODES:
             return error_response(ErrorCode.VALIDATION_ERROR, _PARENTS_ERROR)
         try:
@@ -802,6 +845,7 @@ def create_server(kb_root: Path | str, legacy_tools: Optional[bool] = None) -> A
         event_ids: Optional[List[str]] = None,
         patches: Optional[List[Patch]] = None,
         kg_root: Optional[str] = None,
+        expected_sha256: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create or update any node summary.
 
@@ -809,6 +853,7 @@ def create_server(kb_root: Path | str, legacy_tools: Optional[bool] = None) -> A
         `[{old_str, new_str}]`, each old_str matching the current body
         (without frontmatter) exactly once, applied in order; any miss writes
         nothing. A patch sends only what changes instead of the whole body.
+        Pass the sha256 returned by a source read as expected_sha256 to guard the revision.
 
         `event_ids` promotes captured events (kvault_capture) into this node in
         the same write: each must be pending, the node's source_refs gain
@@ -855,6 +900,7 @@ def create_server(kb_root: Path | str, legacy_tools: Optional[bool] = None) -> A
             allow_similar=allow_similar,
             event_ids=event_ids,
             patches=[p.model_dump() for p in patches] if patches is not None else None,
+            expected_sha256=expected_sha256,
         )
         _record("write", result, started)
         return _strip_ancestors(result, ancestors)
@@ -1611,7 +1657,7 @@ def create_server(kb_root: Path | str, legacy_tools: Optional[bool] = None) -> A
         rows = OpLog(root, session_id=server_session).tail(limit=limit, session=session)
         return success_response({"count": len(rows), "ops": rows})
 
-    _forbid_unknown_arguments(server)
+    _configure_tool_arguments(server)
     return server
 
 

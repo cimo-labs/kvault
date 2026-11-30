@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import stat
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -32,9 +33,11 @@ from kvault.core.frontmatter import (
     parse_frontmatter_strict,
 )
 from kvault.core.locks import KBWriteLock, atomic_write_text
+from kvault.core.json_pages import DEFAULT_BYTES, page_request_error, text_page
 from kvault.core.paths import (
     PathSafetyError,
     resolve_node_path,
+    resolve_within_root,
     validate_node_target,
 )
 from kvault.core.storage import (
@@ -458,6 +461,81 @@ def _summary_path_for_node(kg_root: Path, path: str) -> Path:
 
 def _summary_rel_path(path: str) -> str:
     return "_summary.md" if path == "." else f"{path}/_summary.md"
+
+
+def _summary_source(kg_root: Path, path: str) -> bytes:
+    """Read a regular summary as stored, without text-mode newline translation."""
+    valid, message = _validate_node_path(path)
+    if not valid:
+        raise PathSafetyError(message or "Invalid node path")
+    resolve_node_path(kg_root, path, allow_root=(path == "."), reject_symlinks=True)
+    target = resolve_within_root(kg_root, _summary_rel_path(path), reject_symlinks=True)
+
+    def open_regular(name: str, flags: int) -> int:
+        fd = os.open(name, flags | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("A node summary must be a regular file")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    with open(target, "rb", opener=open_regular) as source:
+        return source.read()
+
+
+def read_source_page(
+    kg_root: Path,
+    path: str,
+    *,
+    offset: int = 0,
+    max_bytes: int = DEFAULT_BYTES,
+    expected_sha256: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Read exact UTF-8 Markdown, including frontmatter and original newlines."""
+    error = page_request_error(offset, max_bytes, expected_sha256)
+    if error:
+        return error
+    try:
+        raw = _summary_source(kg_root, _normalize_node_path(path))
+        content = raw.decode("utf-8")
+    except (FileNotFoundError, NotADirectoryError):
+        return error_response(ErrorCode.NOT_FOUND, "Summary file not found")
+    except (OSError, UnicodeError, PathSafetyError) as exc:
+        return error_response(
+            ErrorCode.VALIDATION_ERROR, f"Could not read the summary: {type(exc).__name__}"
+        )
+    return text_page(
+        content,
+        hashlib.sha256(raw).hexdigest(),
+        offset=offset,
+        max_bytes=max_bytes,
+        expected_sha256=expected_sha256,
+        kind="summary",
+    )
+
+
+def _summary_revision_error(kg_root: Path, path: str, expected: Any) -> Optional[Dict[str, Any]]:
+    """Compare the revision from a source read while holding the vault write lock."""
+    if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+        return error_response(
+            ErrorCode.VALIDATION_ERROR, "expected_sha256 must be 64 lowercase hexadecimal digits"
+        )
+    try:
+        actual = hashlib.sha256(_summary_source(kg_root, path)).hexdigest()
+    except (FileNotFoundError, NotADirectoryError):
+        actual = None
+    except (OSError, PathSafetyError) as exc:
+        return error_response(ErrorCode.VALIDATION_ERROR, f"Could not verify the summary: {exc}")
+    if actual == expected:
+        return None
+    return error_response(
+        ErrorCode.WORKFLOW_ERROR,
+        f"The summary at '{path}' changed or disappeared since it was read",
+        details={"reason": "summary_changed", "path": path, "actual_sha256": actual},
+        hint="Read the node again and apply your intended changes to the current summary.",
+    )
 
 
 def _safe_iterdir(path: Path) -> Iterable[Path]:
@@ -1523,6 +1601,7 @@ def write_node(
     drop_meta_keys: Optional[Sequence[str]] = None,
     preserve_dates: bool = False,
     patches: Optional[List[Dict[str, str]]] = None,
+    expected_sha256: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Write any node summary with YAML frontmatter.
 
@@ -1544,9 +1623,17 @@ def write_node(
         preserve_dates=preserve_dates,
         patches=patches,
     )
-    if patches is None:
+    if patches is None and expected_sha256 is None and not event_ids:
         return _write_node(kg_root, path, **args)
     with KBWriteLock(kg_root) as lock:
+        if expected_sha256 is not None:
+            if create:
+                return error_response(
+                    ErrorCode.VALIDATION_ERROR, "expected_sha256 applies only to an existing node"
+                )
+            conflict = _summary_revision_error(kg_root, _normalize_node_path(path), expected_sha256)
+            if conflict:
+                return conflict
         result = _write_node(kg_root, path, **args)
     if result.get("success"):
         for lock_note in _lock_notes(lock):
@@ -2282,7 +2369,7 @@ def _write_parent_summary_locked(
     return out
 
 
-UPDATE_SUMMARY_KEYS = frozenset({"path", "content", "patches", "meta"})
+UPDATE_SUMMARY_KEYS = frozenset({"path", "content", "patches", "meta", "expected_sha256"})
 
 
 def update_summaries(
@@ -2293,6 +2380,38 @@ def update_summaries(
     updated: List[str] = []
     errors: List[Dict[str, Any]] = []
     with KBWriteLock(kg_root):
+        # Verify every supplied revision before publishing a related rollup.
+        # A batch without revisions retains its ordinary per-item results.
+        guarded_paths = {
+            _normalize_node_path(row["path"])
+            for row in updates
+            if isinstance(row, dict)
+            and "expected_sha256" in row
+            and isinstance(row.get("path"), str)
+        }
+        seen: Set[str] = set()
+        for row in updates:
+            if not isinstance(row, dict):
+                continue
+            p = row.get("path")
+            if not isinstance(p, str) or not p:
+                if "expected_sha256" in row:
+                    return error_response(
+                        ErrorCode.VALIDATION_ERROR, "A guarded update needs a node path"
+                    )
+                continue
+            normalized = _normalize_node_path(p)
+            if normalized not in guarded_paths:
+                continue
+            if normalized in seen:
+                return error_response(
+                    ErrorCode.VALIDATION_ERROR, f"A guarded batch repeats the path '{normalized}'"
+                )
+            seen.add(normalized)
+            if "expected_sha256" in row:
+                conflict = _summary_revision_error(kg_root, normalized, row["expected_sha256"])
+                if conflict:
+                    return conflict
         return _update_summaries_locked(kg_root, updates, updated, errors)
 
 

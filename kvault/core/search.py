@@ -12,7 +12,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Pattern, Sequence, Set, Tuple
 
 from kvault.core import notes as nt
 from kvault.core import structure as st
@@ -20,6 +20,7 @@ from kvault.core.conventions import is_background_child
 from kvault.core.frontmatter import parse_frontmatter
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+_REFERENCE_WORD = re.compile(r"[a-z0-9]+(?:[-_/][a-z0-9]+)*", re.I | re.ASCII)
 _H_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*$", re.MULTILINE)
 _SNIPPET_MAX_CHARS = 440
 #: Snippet length in compact results: one line, enough to recognise the hit.
@@ -176,6 +177,7 @@ def search_nodes(
     query_tokens = _tokens(query)
     if not query_tokens:
         return {"query": query, "count": 0, "total_matched": 0, "results": []}
+    reference = _reference_pattern(query)
 
     wanted_kinds = {k.strip().lower() for k in kinds or () if k and k.strip()}
     prefix = _normalize_prefix(path_prefix)
@@ -230,7 +232,7 @@ def search_nodes(
                 title=doc.title,
                 score=round(score, 3),
                 matched_fields=sorted(matched_fields),
-                snippet=_snippet(doc, query_tokens, max_chars=snippet_max),
+                snippet=_snippet(doc, query_tokens, reference, max_chars=snippet_max),
                 summary_path=doc.summary_path,
                 last_updated=doc.last_updated,
                 content=content,
@@ -657,9 +659,27 @@ def _idf(documents: Sequence[SearchDocument], query_tokens: Sequence[str]) -> Di
     return {token: math.log((n + 1) / (frequencies[token] + 1)) + 1.0 for token in wanted}
 
 
+def _reference_pattern(query: str) -> Optional[Pattern[str]]:
+    """Recognize a lookup consisting solely of one reference such as RV-314."""
+    if not (
+        _REFERENCE_WORD.fullmatch(query)
+        and any(char.isalpha() for char in query)
+        and any(char.isdigit() for char in query)
+    ):
+        return None
+    # Slash-separated codes can each name an item. A suffix or decimal
+    # belongs to its neighbor: RV-314-B is not RV-314, and 0.48mm is not 48mm.
+    start = r"(?<![a-z0-9.+-])" if query[0].isdigit() else r"(?<![a-z0-9])"
+    return re.compile(
+        start + r"(?<![a-z0-9][-_.])" + re.escape(query) + r"(?![a-z0-9]|[-_.][a-z0-9])",
+        re.I | re.ASCII,
+    )
+
+
 def _snippet(
     doc: SearchDocument,
     query_tokens: Sequence[str],
+    reference: Optional[Pattern[str]],
     max_chars: int = _SNIPPET_MAX_CHARS,
 ) -> str:
     if max_chars <= 0:
@@ -676,7 +696,9 @@ def _snippet(
     def match_tokens(pattern: str) -> Optional[re.Match[str]]:
         return re.search(r"(?<![a-z0-9])(?:" + pattern + r")(?![a-z0-9])", text, re.I | re.ASCII)
 
-    match = match_tokens(r"[^a-z0-9]+".join(query_tokens))
+    match = reference.search(text) if reference is not None else None
+    if match is None:
+        match = match_tokens(r"[^a-z0-9]+".join(query_tokens))
     if match is None and len(query_tokens) > 1:
         match = match_tokens("|".join(query_tokens))
     first, last = match.span() if match else (0, 0)

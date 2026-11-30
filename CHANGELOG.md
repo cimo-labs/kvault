@@ -11,6 +11,12 @@ All notable changes to `knowledgevault` are documented in this file.
   match returns a bounded, attributable passage for an open question. The same
   operations are available through `kvault_events`. [Review guide](docs/reviewing-changes.md)
 
+### Fixed
+
+- Searching for an alphanumeric reference such as `RV-314` now previews its
+  complete spelling when it occurs in the note. A nearby variant such as
+  `RV-314-B` could previously supply the preview for the requested item.
+
 ## 0.17.4 - 2026-11-29
 
 ### Changed

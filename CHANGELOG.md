@@ -2,7 +2,7 @@
 
 All notable changes to `knowledgevault` are documented in this file.
 
-## Unreleased
+## 0.17.4 - 2026-11-29
 
 ### Changed
 
